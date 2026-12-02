@@ -597,9 +597,9 @@ static void free_save_context(TiffSaveContext* context) {
     g_free(context);
 }
 
-static void copy_gray_row(gint* dest, guchar* src, gint width, gboolean has_alpha) {
+static void copy_gray_row(gint* dest, const guchar* src, gint width, gboolean has_alpha) {
     gint i;
-    guchar* p;
+    const guchar* p;
 
     p = src;
     for (i = 0; i < width; i++) {
@@ -672,7 +672,6 @@ static gboolean gdk_pixbuf__tiff_image_save_to_callback(GdkPixbufSaveFunc save_f
     const gchar* bits_per_sample = NULL;
     guint16 bps;
     const gchar* compression = NULL;
-    guchar* pixels;
     gboolean has_alpha;
     gushort alpha_samples[1] = {EXTRASAMPLE_UNASSALPHA};
     int y;
@@ -792,18 +791,27 @@ static gboolean gdk_pixbuf__tiff_image_save_to_callback(GdkPixbufSaveFunc save_f
         TIFFSetField(tiff, TIFFTAG_YRESOLUTION, y_resolution);
     }
 
-    pixels = gdk_pixbuf_get_pixels(pixbuf);
     TIFFSetField(tiff, TIFFTAG_ROWSPERSTRIP, height);
     TIFFSetField(tiff, TIFFTAG_FILLORDER, FILLORDER_MSB2LSB);
     TIFFSetField(tiff, TIFFTAG_PLANARCONFIG, PLANARCONFIG_CONTIG);
 
     if (bps == 1) {
+        const guchar* pixels = gdk_pixbuf_read_pixels(pixbuf);
+        gsize mono_bytes = ((gsize)width + 7) / 8;
+        gsize gray_bytes, total;
+        gint *rows, *dith_row_1, *dith_row_2;
         guchar* mono_row;
-        gint *dith_row_1, *dith_row_2, *dith_row_tmp;
 
-        dith_row_1 = g_new(gint, width);
-        dith_row_2 = g_new(gint, width);
-        mono_row = g_malloc((width + 7) / 8);
+        if (!g_size_checked_mul(&gray_bytes, width, sizeof(gint) * (height > 1 ? 2 : 1)) ||
+            !g_size_checked_add(&total, gray_bytes, mono_bytes) || (rows = g_try_malloc(total)) == NULL) {
+            g_set_error_literal(error, GDK_PIXBUF_ERROR, GDK_PIXBUF_ERROR_INSUFFICIENT_MEMORY,
+                                "Insufficient memory for TIFF scanlines");
+            retval = FALSE;
+            goto cleanup;
+        }
+        dith_row_1 = rows;
+        dith_row_2 = rows + width;
+        mono_row = (guchar*)rows + gray_bytes;
 
         copy_gray_row(dith_row_1, pixels, width, has_alpha);
 
@@ -811,10 +819,10 @@ static gboolean gdk_pixbuf__tiff_image_save_to_callback(GdkPixbufSaveFunc save_f
             gint x;
             gint* p;
 
-            memset(mono_row, 0, (width + 7) / 8);
+            memset(mono_row, 0, mono_bytes);
 
             if (y > 0) {
-                dith_row_tmp = dith_row_1;
+                gint* dith_row_tmp = dith_row_1;
                 dith_row_1 = dith_row_2;
                 dith_row_2 = dith_row_tmp;
             }
@@ -855,11 +863,10 @@ static gboolean gdk_pixbuf__tiff_image_save_to_callback(GdkPixbufSaveFunc save_f
             if (TIFFWriteScanline(tiff, mono_row, y, 0) == -1)
                 break;
         }
-        g_free(mono_row);
-        g_free(dith_row_1);
-        g_free(dith_row_2);
+        g_free(rows);
     }
     else {
+        guchar* pixels = gdk_pixbuf_get_pixels(pixbuf);
         for (y = 0; y < height; y++) {
             if (TIFFWriteScanline(tiff, pixels + (gsize)y * rowstride, y, 0) == -1)
                 break;
