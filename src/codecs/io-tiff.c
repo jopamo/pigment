@@ -206,10 +206,9 @@ static GdkPixbuf* tiff_image_parse(TIFF* tiff, TiffContext* context, GError** er
         gdk_pixbuf_set_option(pixbuf, "orientation", str);
     }
 
-    TIFFGetField(tiff, TIFFTAG_COMPRESSION, &codec);
-    if (codec > 0) {
-        gchar str[5];
-        g_snprintf(str, sizeof(str), "%d", codec);
+    if (TIFFGetField(tiff, TIFFTAG_COMPRESSION, &codec) && codec > 0) {
+        gchar str[sizeof "65535"];
+        g_snprintf(str, sizeof(str), "%u", (guint)codec);
         gdk_pixbuf_set_option(pixbuf, "compression", str);
     }
 
