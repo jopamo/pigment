@@ -97,12 +97,12 @@ static gboolean screen_media(ParseSession* session,
 }
 
 /* Leave at on the next non-whitespace token, or exactly at the limit. */
-static gboolean import_token(ParseSession* session,
-                             lxa_css_tokens_t* tokens,
-                             size_t* at,
-                             size_t after,
-                             lxa_css_token_t* token,
-                             lxa_span_t* text) {
+static gboolean nonspace(ParseSession* session,
+                         lxa_css_tokens_t* tokens,
+                         size_t* at,
+                         size_t after,
+                         lxa_css_token_t* token,
+                         lxa_span_t* text) {
     for (; *at < after; (*at)++) {
         if (lxa_budget_charge(&session->budget, LXA_BUDGET_WORK, 1, NULL) != LXA_OK ||
             lxa_css_tokens_get(tokens, *at, token, text) != LXA_OK)
@@ -125,7 +125,7 @@ static gboolean import_sheet(ParseSession* session,
     char *uri, *data, *mime = NULL;
     gsize size = 0;
     gboolean ok;
-    if (!import_token(session, tokens, &at, after, &token, &text))
+    if (!nonspace(session, tokens, &at, after, &token, &text))
         return FALSE;
     if (at == after)
         return TRUE;
@@ -140,13 +140,13 @@ static gboolean import_sheet(ParseSession* session,
         if (!part.closed)
             return TRUE;
         at++;
-        if (!import_token(session, tokens, &at, part.after - 1, &token, &text))
+        if (!nonspace(session, tokens, &at, part.after - 1, &token, &text))
             return FALSE;
         if (at >= part.after - 1 || token.kind != LXA_CSS_STRING)
             return TRUE;
         target = text;
         at++;
-        if (!import_token(session, tokens, &at, part.after - 1, &token, &text))
+        if (!nonspace(session, tokens, &at, part.after - 1, &token, &text))
             return FALSE;
         if (at != part.after - 1)
             return TRUE;
@@ -156,7 +156,7 @@ static gboolean import_sheet(ParseSession* session,
         return TRUE;
     if (!target.length)
         return TRUE;
-    if (!import_token(session, tokens, &at, after, &token, &text) ||
+    if (!nonspace(session, tokens, &at, after, &token, &text) ||
         !screen_media(session, tokens, blocks, at, after, &applies))
         return FALSE;
     if (!applies)
@@ -305,95 +305,6 @@ static gboolean split_selectors(ParseSession* session,
     return TRUE;
 }
 
-static gboolean emit_rule(ParseSession* session,
-                          lxa_css_tokens_t* tokens,
-                          lxa_css_blocks_t* blocks,
-                          const SheetRule* rule,
-                          lxa_span_t source,
-                          const lxa_allocator_t* allocator) {
-    lxa_css_declarations_t* declarations = NULL;
-    lxa_vector_t commas;
-    size_t selector_count = rule->first < rule->end;
-    lxa_buffer_t value;
-    char key[RSVG_MAX_CSS_SELECTOR_LENGTH + 1];
-    gboolean ok = FALSE;
-    if (++session->rules > RSVG_MAX_CSS_RULES)
-        return FALSE;
-    if (lxa_vector_init(&commas, allocator, sizeof(size_t)) != LXA_OK)
-        return FALSE;
-    if (lxa_vector_bind_budget(&commas, &session->budget) != LXA_OK ||
-        (rule->list && !split_selectors(session, tokens, blocks, rule, &commas, &selector_count)))
-        goto selectors_done;
-    if (!selector_count) {
-        ok = TRUE;
-        goto selectors_done;
-    }
-    if (lxa_css_declarations_create(allocator, blocks, &declarations) != LXA_OK)
-        goto selectors_done;
-    if (lxa_buffer_init(&value, allocator) != LXA_OK)
-        goto declarations_done;
-    if (lxa_buffer_bind_budget(&value, &session->budget) != LXA_OK)
-        goto value_done;
-    if (lxa_css_declarations_build(declarations, tokens, blocks, rule->end + 1, rule->body_after,
-                                   RSVG_MAX_CSS_DECLARATIONS - session->declarations) != LXA_OK)
-        goto value_done;
-    session->declarations += lxa_css_declarations_length(declarations);
-    for (size_t d = 0; d < lxa_css_declarations_length(declarations); d++) {
-        lxa_css_declaration_t decl;
-        lxa_css_token_t token;
-        lxa_span_t name;
-        if (lxa_size_add(session->source_order, 1, &session->source_order) != LXA_OK)
-            goto value_done;
-        if (session->document_order)
-            *session->document_order = session->source_order;
-        if (lxa_css_declarations_get(declarations, d, &decl) != LXA_OK ||
-            lxa_css_tokens_get(tokens, decl.name, &token, &name) != LXA_OK || name.length == 0 ||
-            name.length > RSVG_MAX_CSS_SIZE ||
-            lxa_css_value_text(tokens, blocks, decl.value_first, decl.value_after, source, RSVG_MAX_CSS_SIZE, &value) !=
-                LXA_OK)
-            goto value_done;
-        size_t first = rule->first;
-        for (size_t s = 0; s < selector_count; s++) {
-            size_t key_length, after = rule->end;
-            if (s + 1 < selector_count) {
-                void* position;
-                if (lxa_vector_at(&commas, s, &position) != LXA_OK)
-                    goto value_done;
-                after = *(const size_t*)position;
-            }
-            if (!selector_key(session, tokens, first, after, key, &key_length))
-                goto value_done;
-            first = after + 1;
-            if (!key_length)
-                continue;
-            /* Estimate retained hash/strings overhead before publishing. */
-            size_t charge, next_retained;
-            size_t current = session->document_sheet ? session->engine->doc_retained : session->new_user_retained;
-            if (lxa_size_add(key_length, name.length, &charge) != LXA_OK ||
-                lxa_size_add(charge, value.length, &charge) != LXA_OK || lxa_size_add(charge, 512, &charge) != LXA_OK ||
-                lxa_size_add(current, charge, &next_retained) != LXA_OK ||
-                lxa_budget_charge(&session->budget, LXA_BUDGET_MEMORY, charge, NULL) != LXA_OK)
-                goto value_done;
-            if (session->document_sheet)
-                session->engine->doc_retained = next_retained;
-            else
-                session->new_user_retained = next_retained;
-            char* property = g_strndup((const char*)name.data, name.length);
-            rsvg_css_define_style(session->props, key, property, (const char*)value.data, decl.important,
-                                  session->source_order);
-            g_free(property);
-        }
-    }
-    ok = TRUE;
-value_done:
-    lxa_buffer_destroy(&value);
-declarations_done:
-    lxa_css_declarations_destroy(declarations);
-selectors_done:
-    lxa_vector_destroy(&commas);
-    return ok;
-}
-
 /* Only top-level braces and at-rule semicolons terminate the prelude. A
  * declaration-shaped --name: prelude is not a qualified rule and must not
  * end the import prefix. Do not allocate selector offsets for opaque rules. */
@@ -436,6 +347,205 @@ static gboolean read_rule(ParseSession* session,
             custom = FALSE;
         }
     }
+}
+
+typedef struct {
+    size_t name, first, after;
+    gboolean important;
+} Declaration;
+
+typedef struct {
+    Declaration first;
+    lxa_vector_t rest;
+    size_t count;
+} Declarations;
+
+/* Validate the rule before publishing its first property. Scan values as
+ * components: a nested semicolon or !important is part of the value. */
+static gboolean declarations(ParseSession* session,
+                             lxa_css_tokens_t* tokens,
+                             lxa_css_blocks_t* blocks,
+                             RuleFrame frame,
+                             Declarations* list) {
+    gboolean no_more_blocks = FALSE;
+    while (frame.at < frame.after) {
+        lxa_css_token_t t;
+        lxa_span_t text;
+        if (!nonspace(session, tokens, &frame.at, frame.after, &t, &text))
+            return FALSE;
+        if (frame.at == frame.after)
+            break;
+        if (t.kind == LXA_CSS_SEMICOLON) {
+            frame.at++;
+            continue;
+        }
+        if (t.kind == LXA_CSS_AT_KEYWORD) {
+            SheetRule ignored;
+            if (!read_rule(session, tokens, blocks, &frame, t, text, &ignored))
+                return FALSE;
+            continue;
+        }
+        Declaration decl = {.name = frame.at};
+        gboolean custom = t.kind == LXA_CSS_IDENT && text.length >= 2 && !memcmp(text.data, "--", 2);
+        gboolean value = FALSE, bang = FALSE;
+        size_t components = 0, before_bang = 0, brace_after = 0;
+        if (t.kind == LXA_CSS_IDENT) {
+            frame.at++;
+            if (!nonspace(session, tokens, &frame.at, frame.after, &t, &text))
+                return FALSE;
+            if (frame.at < frame.after && t.kind == LXA_CSS_COLON) {
+                value = TRUE;
+                frame.at++;
+                if (!nonspace(session, tokens, &frame.at, frame.after, &t, &text))
+                    return FALSE;
+                decl.first = decl.after = frame.at;
+            }
+        }
+        while (frame.at < frame.after && t.kind != LXA_CSS_SEMICOLON) {
+            size_t at = frame.at++;
+            if (t.kind == LXA_CSS_LEFT_BRACE || t.kind == LXA_CSS_FUNCTION || t.kind == LXA_CSS_LEFT_PAREN ||
+                t.kind == LXA_CSS_LEFT_SQUARE) {
+                lxa_css_component_range_t part;
+                if (lxa_css_blocks_next(blocks, at, &part) != LXA_OK || part.after <= at || part.after > frame.after)
+                    return FALSE;
+                frame.at = part.after;
+                if (!brace_after && t.kind == LXA_CSS_LEFT_BRACE)
+                    brace_after = frame.at;
+            }
+            decl.important = bang && t.kind == LXA_CSS_IDENT && keyword(text, "important");
+            bang = t.kind == LXA_CSS_DELIM && t.codepoint == '!';
+            if (bang)
+                before_bang = decl.after;
+            decl.after = frame.at;
+            components++;
+            if (brace_after && (!value || (!custom && components > 3))) {
+                value = FALSE;
+                break;
+            }
+            if (!nonspace(session, tokens, &frame.at, frame.after, &t, &text))
+                return FALSE;
+        }
+        if (frame.at < frame.after && t.kind == LXA_CSS_SEMICOLON)
+            frame.at++;
+        if (value && (custom || !brace_after || components - (decl.important ? 2 : 0) == 1)) {
+            if (list->count >= RSVG_MAX_CSS_DECLARATIONS - session->declarations)
+                return FALSE;
+            if (decl.important)
+                decl.after = before_bang;
+            if (!list->count)
+                list->first = decl;
+            else if (lxa_vector_push(&list->rest, &decl) != LXA_OK)
+                return FALSE;
+            list->count++;
+        }
+        else if (brace_after)
+            frame.at = brace_after;
+        else if (!no_more_blocks && frame.at < frame.after) {
+            /* An invalid declaration may start a nested qualified rule
+             * whose block follows a semicolon. Search the remaining suffix
+             * once; absent a block, resume just after this declaration. */
+            RuleFrame rest = frame;
+            SheetRule ignored;
+            /* Start on the consumed semicolon, never on a later at-keyword. */
+            rest.at--;
+            if (!read_rule(session, tokens, blocks, &rest, t, text, &ignored))
+                return FALSE;
+            if (ignored.body_after)
+                frame.at = rest.at;
+            else
+                no_more_blocks = TRUE;
+        }
+    }
+    session->declarations += list->count;
+    return TRUE;
+}
+
+static gboolean emit_rule(ParseSession* session,
+                          lxa_css_tokens_t* tokens,
+                          lxa_css_blocks_t* blocks,
+                          const SheetRule* rule,
+                          lxa_span_t source,
+                          const lxa_allocator_t* allocator) {
+    Declarations list = {0};
+    lxa_vector_t commas;
+    size_t selector_count = rule->first < rule->end;
+    lxa_buffer_t value;
+    char key[RSVG_MAX_CSS_SELECTOR_LENGTH + 1];
+    gboolean ok = FALSE;
+    if (++session->rules > RSVG_MAX_CSS_RULES)
+        return FALSE;
+    if (lxa_vector_init(&commas, allocator, sizeof(size_t)) != LXA_OK)
+        return FALSE;
+    if (lxa_vector_bind_budget(&commas, &session->budget) != LXA_OK ||
+        (rule->list && !split_selectors(session, tokens, blocks, rule, &commas, &selector_count)))
+        goto selectors_done;
+    if (!selector_count) {
+        ok = TRUE;
+        goto selectors_done;
+    }
+    if (lxa_vector_init(&list.rest, allocator, sizeof(Declaration)) != LXA_OK)
+        goto selectors_done;
+    if (lxa_vector_bind_budget(&list.rest, &session->budget) != LXA_OK || lxa_buffer_init(&value, allocator) != LXA_OK)
+        goto declarations_done;
+    if (lxa_buffer_bind_budget(&value, &session->budget) != LXA_OK)
+        goto value_done;
+    if (!declarations(session, tokens, blocks, (RuleFrame){rule->end + 1, rule->body_after}, &list))
+        goto value_done;
+    for (size_t d = 0; d < list.count; d++) {
+        void* slot = &list.first;
+        if (d && lxa_vector_at(&list.rest, d - 1, &slot) != LXA_OK)
+            goto value_done;
+        const Declaration* decl = slot;
+        lxa_css_token_t token;
+        lxa_span_t name;
+        if (lxa_size_add(session->source_order, 1, &session->source_order) != LXA_OK)
+            goto value_done;
+        if (session->document_order)
+            *session->document_order = session->source_order;
+        if (lxa_css_tokens_get(tokens, decl->name, &token, &name) != LXA_OK || name.length == 0 ||
+            name.length > RSVG_MAX_CSS_SIZE ||
+            lxa_css_value_text(tokens, blocks, decl->first, decl->after, source, RSVG_MAX_CSS_SIZE, &value) != LXA_OK)
+            goto value_done;
+        size_t first = rule->first;
+        for (size_t s = 0; s < selector_count; s++) {
+            size_t key_length, after = rule->end;
+            if (s + 1 < selector_count) {
+                void* position;
+                if (lxa_vector_at(&commas, s, &position) != LXA_OK)
+                    goto value_done;
+                after = *(const size_t*)position;
+            }
+            if (!selector_key(session, tokens, first, after, key, &key_length))
+                goto value_done;
+            first = after + 1;
+            if (!key_length)
+                continue;
+            /* Estimate retained hash/strings overhead before publishing. */
+            size_t charge, next_retained;
+            size_t current = session->document_sheet ? session->engine->doc_retained : session->new_user_retained;
+            if (lxa_size_add(key_length, name.length, &charge) != LXA_OK ||
+                lxa_size_add(charge, value.length, &charge) != LXA_OK || lxa_size_add(charge, 512, &charge) != LXA_OK ||
+                lxa_size_add(current, charge, &next_retained) != LXA_OK ||
+                lxa_budget_charge(&session->budget, LXA_BUDGET_MEMORY, charge, NULL) != LXA_OK)
+                goto value_done;
+            if (session->document_sheet)
+                session->engine->doc_retained = next_retained;
+            else
+                session->new_user_retained = next_retained;
+            char* property = g_strndup((const char*)name.data, name.length);
+            rsvg_css_define_style(session->props, key, property, (const char*)value.data, decl->important,
+                                  session->source_order);
+            g_free(property);
+        }
+    }
+    ok = TRUE;
+value_done:
+    lxa_buffer_destroy(&value);
+declarations_done:
+    lxa_vector_destroy(&list.rest);
+selectors_done:
+    lxa_vector_destroy(&commas);
+    return ok;
 }
 
 static gboolean walk(ParseSession* session,
