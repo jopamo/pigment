@@ -26,6 +26,12 @@ typedef struct {
     size_t at, after;
 } RuleFrame;
 
+typedef struct {
+    size_t first, end; /* Prelude, excluding the at-keyword. */
+    size_t body_after; /* Zero for a statement or an ignored qualified rule. */
+    gboolean list;
+} SheetRule;
+
 static gboolean parse_sheet(ParseSession* session, const char* source, size_t length, unsigned depth);
 
 static gboolean keyword(lxa_span_t text, const char* word) {
@@ -110,9 +116,9 @@ static gboolean import_token(ParseSession* session,
 static gboolean import_sheet(ParseSession* session,
                              lxa_css_tokens_t* tokens,
                              lxa_css_blocks_t* blocks,
-                             const lxa_css_rule_t* rule,
+                             const SheetRule* rule,
                              unsigned depth) {
-    size_t at = rule->prelude_first, after = rule->prelude_after;
+    size_t at = rule->first, after = rule->end;
     lxa_css_token_t token;
     lxa_span_t text, target;
     gboolean applies;
@@ -263,12 +269,12 @@ static gboolean selector_key(ParseSession* session,
 static gboolean split_selectors(ParseSession* session,
                                 lxa_css_tokens_t* tokens,
                                 lxa_css_blocks_t* blocks,
-                                const lxa_css_rule_t* rule,
+                                const SheetRule* rule,
                                 lxa_vector_t* commas,
                                 size_t* count) {
     gboolean nonempty = FALSE;
     *count = 0;
-    for (size_t at = rule->prelude_first; at < rule->prelude_after;) {
+    for (size_t at = rule->first; at < rule->end;) {
         lxa_css_token_t t;
         lxa_span_t text;
         if (lxa_budget_charge(&session->budget, LXA_BUDGET_WORK, 1, NULL) != LXA_OK ||
@@ -285,7 +291,7 @@ static gboolean split_selectors(ParseSession* session,
         else {
             lxa_css_component_range_t part;
             if (lxa_css_blocks_next(blocks, at, &part) != LXA_OK || part.after <= at ||
-                part.after > rule->prelude_after)
+                part.after > rule->end)
                 return FALSE;
             nonempty |= t.kind != LXA_CSS_WHITESPACE;
             at = part.after;
@@ -302,12 +308,12 @@ static gboolean split_selectors(ParseSession* session,
 static gboolean emit_rule(ParseSession* session,
                           lxa_css_tokens_t* tokens,
                           lxa_css_blocks_t* blocks,
-                          const lxa_css_rule_t* rule,
+                          const SheetRule* rule,
                           lxa_span_t source,
                           const lxa_allocator_t* allocator) {
     lxa_css_declarations_t* declarations = NULL;
     lxa_vector_t commas;
-    size_t selector_count;
+    size_t selector_count = rule->first < rule->end;
     lxa_buffer_t value;
     char key[RSVG_MAX_CSS_SELECTOR_LENGTH + 1];
     gboolean ok = FALSE;
@@ -316,7 +322,7 @@ static gboolean emit_rule(ParseSession* session,
     if (lxa_vector_init(&commas, allocator, sizeof(size_t)) != LXA_OK)
         return FALSE;
     if (lxa_vector_bind_budget(&commas, &session->budget) != LXA_OK ||
-        !split_selectors(session, tokens, blocks, rule, &commas, &selector_count))
+        (rule->list && !split_selectors(session, tokens, blocks, rule, &commas, &selector_count)))
         goto selectors_done;
     if (!selector_count) {
         ok = TRUE;
@@ -328,7 +334,7 @@ static gboolean emit_rule(ParseSession* session,
         goto declarations_done;
     if (lxa_buffer_bind_budget(&value, &session->budget) != LXA_OK)
         goto value_done;
-    if (lxa_css_declarations_build(declarations, tokens, blocks, rule->block_open + 1, rule->block_after,
+    if (lxa_css_declarations_build(declarations, tokens, blocks, rule->end + 1, rule->body_after,
                                    RSVG_MAX_CSS_DECLARATIONS - session->declarations) != LXA_OK)
         goto value_done;
     session->declarations += lxa_css_declarations_length(declarations);
@@ -346,9 +352,9 @@ static gboolean emit_rule(ParseSession* session,
             lxa_css_value_text(tokens, blocks, decl.value_first, decl.value_after, source, RSVG_MAX_CSS_SIZE, &value) !=
                 LXA_OK)
             goto value_done;
-        size_t first = rule->prelude_first;
+        size_t first = rule->first;
         for (size_t s = 0; s < selector_count; s++) {
-            size_t key_length, after = rule->prelude_after;
+            size_t key_length, after = rule->end;
             if (s + 1 < selector_count) {
                 void* position;
                 if (lxa_vector_at(&commas, s, &position) != LXA_OK)
@@ -388,6 +394,50 @@ selectors_done:
     return ok;
 }
 
+/* Only top-level braces and at-rule semicolons terminate the prelude. A
+ * declaration-shaped --name: prelude is not a qualified rule and must not
+ * end the import prefix. Do not allocate selector offsets for opaque rules. */
+static gboolean read_rule(ParseSession* session,
+                          lxa_css_tokens_t* tokens,
+                          lxa_css_blocks_t* blocks,
+                          RuleFrame* frame,
+                          lxa_css_token_t token,
+                          lxa_span_t text,
+                          SheetRule* rule) {
+    gboolean at_rule = token.kind == LXA_CSS_AT_KEYWORD;
+    gboolean custom = token.kind == LXA_CSS_IDENT && text.length >= 2 && text.data[0] == '-' && text.data[1] == '-';
+    gboolean declaration = FALSE;
+    *rule = (SheetRule){.first = frame->at + at_rule, .end = frame->after};
+    for (;;) {
+        size_t at = frame->at;
+        if (at_rule && token.kind == LXA_CSS_SEMICOLON) {
+            rule->end = at;
+            frame->at++;
+            return TRUE;
+        }
+        lxa_css_component_range_t part;
+        if (lxa_css_blocks_next(blocks, at, &part) != LXA_OK || part.after <= at || part.after > frame->after)
+            return FALSE;
+        frame->at = part.after;
+        if (token.kind == LXA_CSS_LEFT_BRACE) {
+            rule->end = at;
+            if (!declaration)
+                rule->body_after = part.after - part.closed;
+            return TRUE;
+        }
+        rule->list |= token.kind == LXA_CSS_COMMA;
+        if (frame->at == frame->after)
+            return TRUE;
+        if (lxa_budget_charge(&session->budget, LXA_BUDGET_WORK, 1, NULL) != LXA_OK ||
+            lxa_css_tokens_get(tokens, frame->at, &token, &text) != LXA_OK)
+            return FALSE;
+        if (custom && token.kind != LXA_CSS_WHITESPACE) {
+            declaration = token.kind == LXA_CSS_COLON;
+            custom = FALSE;
+        }
+    }
+}
+
 static gboolean walk(ParseSession* session,
                      lxa_css_tokens_t* tokens,
                      lxa_css_blocks_t* blocks,
@@ -399,7 +449,7 @@ static gboolean walk(ParseSession* session,
     gboolean past_imports = FALSE;
     while (level) {
         RuleFrame* frame = &frames[level - 1];
-        lxa_css_rule_t rule;
+        SheetRule rule;
         lxa_css_token_t token;
         lxa_span_t text;
         gboolean applies;
@@ -414,33 +464,29 @@ static gboolean walk(ParseSession* session,
             frame->at++;
             continue;
         }
-        if (lxa_css_rule_parse(tokens, blocks, frame->at, frame->after, &rule) != LXA_OK || rule.after <= frame->at ||
-            rule.after > frame->after)
+        if (!read_rule(session, tokens, blocks, frame, token, text, &rule))
             return FALSE;
-        frame->at = rule.after;
-        if (!rule.valid)
-            continue;
-        if (rule.kind == LXA_CSS_RULE_AT) {
-            if (level == 1 && !past_imports && !rule.has_block && keyword(text, "import")) {
+        if (token.kind == LXA_CSS_AT_KEYWORD) {
+            if (level == 1 && !past_imports && !rule.body_after && keyword(text, "import")) {
                 if (!import_sheet(session, tokens, blocks, &rule, depth))
                     return FALSE;
             }
-            else if (rule.has_block && keyword(text, "media")) {
+            else if (rule.body_after && keyword(text, "media")) {
                 past_imports = TRUE;
-                if (!screen_media(session, tokens, blocks, rule.prelude_first, rule.prelude_after, &applies))
+                if (!screen_media(session, tokens, blocks, rule.first, rule.end, &applies))
                     return FALSE;
                 if (applies) {
                     if (level == RSVG_MAX_CSS_MEDIA_DEPTH)
                         return FALSE;
-                    frames[level++] = (RuleFrame){rule.block_open + 1, rule.block_after};
+                    frames[level++] = (RuleFrame){rule.end + 1, rule.body_after};
                 }
             }
             else
                 past_imports = TRUE; /* Unknown at-rule stays opaque. */
         }
-        else {
+        else if (rule.body_after) {
             past_imports = TRUE;
-            if (rule.has_block && !emit_rule(session, tokens, blocks, &rule, source, allocator))
+            if (!emit_rule(session, tokens, blocks, &rule, source, allocator))
                 return FALSE;
         }
     }
