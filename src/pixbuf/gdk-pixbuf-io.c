@@ -222,42 +222,41 @@ gchar* gdk_pixbuf_get_toplevel(void) {
 
 #ifdef USE_GMODULE
 
-static gboolean scan_string(const char** pos, GString* out) {
-    const char *p = *pos, *q = *pos;
-    char *tmp, *tmp2;
-    gboolean quoted;
-
+/* Return an owned field, leaving the cursor unchanged on failure. */
+static char* scan_string(char** pos) {
+    char* p = *pos;
     while (g_ascii_isspace(*p))
         p++;
+    if (*p != '"')
+        return NULL;
 
-    if (!*p)
-        return FALSE;
-    else if (*p == '"') {
-        p++;
-        quoted = FALSE;
-        for (q = p; (*q != '"') || quoted; q++) {
-            if (!*q)
-                return FALSE;
-            quoted = (*q == '\\') && !quoted;
+    char* start = ++p;
+    gboolean escaped = FALSE;
+    while (*p != '"') {
+        if (*p == '\\') {
+            escaped = TRUE;
+            p++;
         }
-
-        tmp = g_strndup(p, q - p);
-        tmp2 = g_strcompress(tmp);
-        g_string_truncate(out, 0);
-        g_string_append(out, tmp2);
-        g_free(tmp);
-        g_free(tmp2);
+        if (!*p)
+            return NULL;
+        p++;
     }
 
-    q++;
-    *pos = q;
-
-    return TRUE;
+    char* field;
+    if (escaped) {
+        *p = '\0';
+        field = g_strcompress(start);
+        *p = '"';
+    }
+    else
+        field = g_strndup(start, p - start);
+    *pos = p + 1;
+    return field;
 }
 
-static gboolean scan_uint(const char** pos, guint32 limit, guint32* out) {
+static gboolean scan_uint(char** pos, guint32 limit, guint32* out) {
     guint64 value = 0;
-    const char* p = *pos;
+    char* p = *pos;
 
     while (g_ascii_isspace(*p))
         p++;
@@ -281,8 +280,8 @@ static gboolean scan_uint(const char** pos, guint32 limit, guint32* out) {
     return TRUE;
 }
 
-static gboolean skip_space(const char** pos) {
-    const char* p = *pos;
+static gboolean skip_space(char** pos) {
+    char* p = *pos;
 
     while (g_ascii_isspace(*p))
         p++;
@@ -290,6 +289,23 @@ static gboolean skip_space(const char** pos) {
     *pos = p;
 
     return !(*p == '\0');
+}
+
+static gchar** scan_string_list(char* p) {
+    GPtrArray* fields = g_ptr_array_new_with_free_func(g_free);
+    while (skip_space(&p)) {
+        gchar* field = scan_string(&p);
+        if (!field) {
+            g_ptr_array_unref(fields);
+            return NULL;
+        }
+        if (*field)
+            g_ptr_array_add(fields, field);
+        else
+            g_free(field);
+    }
+    g_ptr_array_add(fields, NULL);
+    return (gchar**)g_ptr_array_free(fields, FALSE);
 }
 
 #ifdef GDK_PIXBUF_RELOCATABLE
@@ -310,22 +326,6 @@ static char* get_libdir(void) {
 #define GDK_PIXBUF_LIBDIR get_libdir()
 
 #endif /* GDK_PIXBUF_RELOCATABLE */
-
-/* In case we have a relative module path in the loaders cache
- * prepend the toplevel dir */
-static gchar* build_module_path(const gchar* path) {
-#ifdef GDK_PIXBUF_RELOCATABLE
-    if (g_path_is_absolute(path)) {
-        return g_strdup(path);
-    }
-    else {
-        const gchar* toplevel = gdk_pixbuf_get_toplevel();
-        return toplevel ? g_build_filename(toplevel, path, NULL) : NULL;
-    }
-#else
-    return g_strdup(path);
-#endif
-}
 
 static gchar* gdk_pixbuf_get_module_file(void) {
     gchar* result = g_strdup(g_getenv("GDK_PIXBUF_MODULE_FILE"));
@@ -373,7 +373,6 @@ static gboolean gdk_pixbuf_io_init_modules(const char* filename, GError** error)
     GIOChannel* channel;
     gchar* line_buf;
     gsize term;
-    GString* tmp_buf = g_string_new(NULL);
     gboolean have_error = FALSE;
     GdkPixbufModule* module = NULL;
     int n_patterns = 0;
@@ -392,7 +391,6 @@ static gboolean gdk_pixbuf_io_init_modules(const char* filename, GError** error)
                     "to make things work again for the time being.",
                     filename_utf8, local_error->message, filename_utf8);
         g_clear_error(&local_error);
-        g_string_free(tmp_buf, TRUE);
         g_free(filename_utf8);
         return FALSE;
     }
@@ -400,9 +398,7 @@ static gboolean gdk_pixbuf_io_init_modules(const char* filename, GError** error)
     num_formats = g_slist_length(file_formats);
 
     while (!have_error && g_io_channel_read_line(channel, &line_buf, NULL, &term, NULL) == G_IO_STATUS_NORMAL) {
-        const char* p;
-
-        p = line_buf;
+        char* p = line_buf;
 
         line_buf[term] = 0;
 
@@ -424,74 +420,53 @@ static gboolean gdk_pixbuf_io_init_modules(const char* filename, GError** error)
             module = g_new0(GdkPixbufModule, 1);
             n_patterns = 0;
 
-            if (!scan_string(&p, tmp_buf)) {
-                g_warning("Error parsing loader info in '%s'\n  %s", filename, line_buf);
-                have_error = TRUE;
-            }
-            module->module_path = build_module_path(tmp_buf->str);
+            module->module_path = scan_string(&p);
+            if (!module->module_path)
+                goto parse_error;
 #ifdef GDK_PIXBUF_RELOCATABLE
-            if (module->module_path == NULL) {
-                g_set_error_literal(&local_error, G_IO_ERROR, G_IO_ERROR_NOT_INITIALIZED,
-                                    "Cannot determine executable prefix");
-                have_error = TRUE;
+            if (!g_path_is_absolute(module->module_path)) {
+                const gchar* toplevel = gdk_pixbuf_get_toplevel();
+                if (!toplevel) {
+                    g_set_error_literal(&local_error, G_IO_ERROR, G_IO_ERROR_NOT_INITIALIZED,
+                                        "Cannot determine executable prefix");
+                    have_error = TRUE;
+                    goto next_line;
+                }
+                gchar* path = g_build_filename(toplevel, module->module_path, NULL);
+                g_free(module->module_path);
+                module->module_path = path;
             }
 #endif
         }
         else if (!module->module_name) {
             module->info = g_new0(GdkPixbufFormat, 1);
-            if (!scan_string(&p, tmp_buf)) {
-                g_warning("Error parsing loader info in '%s'\n  %s", filename, line_buf);
-                have_error = TRUE;
-            }
-            module->info->name = g_strdup(tmp_buf->str);
+            module->info->name = scan_string(&p);
+            if (!module->info->name || !scan_uint(&p, G_MAXUINT32, &module->info->flags))
+                goto parse_error;
             module->module_name = module->info->name;
-
-            if (!scan_uint(&p, G_MAXUINT32, &module->info->flags)) {
-                g_warning("Error parsing loader info in '%s'\n  %s", filename, line_buf);
-                have_error = TRUE;
-                goto next_line;
-            }
-
-            if (!scan_string(&p, tmp_buf)) {
-                g_warning("Error parsing loader info in '%s'\n  %s", filename, line_buf);
-                have_error = TRUE;
-            }
-            if (tmp_buf->str[0] != 0)
-                module->info->domain = g_strdup(tmp_buf->str);
-
-            if (!scan_string(&p, tmp_buf)) {
-                g_warning("Error parsing loader info in '%s'\n  %s", filename, line_buf);
-                have_error = TRUE;
-            }
-            module->info->description = g_strdup(tmp_buf->str);
-
-            if (scan_string(&p, tmp_buf)) {
-                module->info->license = g_strdup(tmp_buf->str);
+            module->info->domain = scan_string(&p);
+            if (!module->info->domain)
+                goto parse_error;
+            if (!*module->info->domain)
+                g_clear_pointer(&module->info->domain, g_free);
+            module->info->description = scan_string(&p);
+            if (!module->info->description)
+                goto parse_error;
+            if (skip_space(&p)) {
+                module->info->license = scan_string(&p);
+                if (!module->info->license)
+                    goto parse_error;
             }
         }
         else if (!module->info->mime_types) {
-            int n = 1;
-            module->info->mime_types = g_new0(gchar*, 1);
-            while (scan_string(&p, tmp_buf)) {
-                if (tmp_buf->str[0] != 0) {
-                    module->info->mime_types = g_realloc(module->info->mime_types, (n + 1) * sizeof(gchar*));
-                    module->info->mime_types[n - 1] = g_strdup(tmp_buf->str);
-                    module->info->mime_types[n] = NULL;
-                    n++;
-                }
-            }
+            module->info->mime_types = scan_string_list(p);
+            if (!module->info->mime_types)
+                goto parse_error;
         }
         else if (!module->info->extensions) {
-            int n = 1;
-            module->info->extensions = g_new0(gchar*, 1);
-            while (scan_string(&p, tmp_buf)) {
-                if (tmp_buf->str[0] != 0) {
-                    module->info->extensions = g_realloc(module->info->extensions, (n + 1) * sizeof(gchar*));
-                    module->info->extensions[n - 1] = g_strdup(tmp_buf->str);
-                    module->info->extensions[n] = NULL;
-                    n++;
-                }
-            }
+            module->info->extensions = scan_string_list(p);
+            if (!module->info->extensions)
+                goto parse_error;
         }
         else {
             n_patterns++;
@@ -502,35 +477,29 @@ static gboolean gdk_pixbuf_io_init_modules(const char* filename, GError** error)
             pattern->mask = NULL;
             pattern->relevance = 0;
             pattern--;
-            pattern->prefix = NULL;
             pattern->mask = NULL;
-            pattern->relevance = 0;
-            if (!scan_string(&p, tmp_buf))
-                goto context_error;
-            pattern->prefix = g_strdup(tmp_buf->str);
-
-            if (!scan_string(&p, tmp_buf))
-                goto context_error;
-            if (*tmp_buf->str)
-                pattern->mask = g_strdup(tmp_buf->str);
-            else
-                pattern->mask = NULL;
+            pattern->prefix = scan_string(&p);
+            if (!pattern->prefix)
+                goto parse_error;
+            pattern->mask = scan_string(&p);
+            if (!pattern->mask)
+                goto parse_error;
+            if (!*pattern->mask)
+                g_clear_pointer(&pattern->mask, g_free);
 
             guint32 relevance;
             if (!scan_uint(&p, G_MAXINT, &relevance))
-                goto context_error;
+                goto parse_error;
             pattern->relevance = (int)relevance;
-
-            goto next_line;
-
-        context_error:
-            g_warning("Error parsing loader info in '%s'\n  %s", filename, line_buf);
-            have_error = TRUE;
         }
+        goto next_line;
+
+    parse_error:
+        g_warning("Error parsing loader info in '%s'\n  %s", filename, line_buf);
+        have_error = TRUE;
     next_line:
         g_free(line_buf);
     }
-    g_string_free(tmp_buf, TRUE);
     g_io_channel_unref(channel);
     free_cache_module(module);
 
