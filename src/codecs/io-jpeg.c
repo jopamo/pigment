@@ -1232,6 +1232,20 @@ void to_callback_terminate(j_compress_ptr cinfo) {
     to_callback_do_write(cinfo, TO_FUNCTION_BUF_SIZE - destmgr->pub.free_in_buffer);
 }
 
+static int jpeg_parse_save_number(const char* key, const char* text, int minimum, int maximum, GError** error) {
+    char* end;
+    gint64 value = g_ascii_strtoll(text, &end, 10);
+    if (end != text && value >= minimum && value <= maximum) {
+        while (g_ascii_isspace(*end))
+            end++;
+        if (*end == '\0')
+            return (int)value;
+    }
+    g_set_error(error, GDK_PIXBUF_ERROR, GDK_PIXBUF_ERROR_BAD_OPTION,
+                "JPEG %s must be a value between %d and %d; value “%s” is not allowed.", key, minimum, maximum, text);
+    return -1;
+}
+
 static gboolean real_save_jpeg(GdkPixbuf* pixbuf,
                                gchar** keys,
                                gchar** values,
@@ -1265,62 +1279,22 @@ static gboolean real_save_jpeg(GdkPixbuf* pixbuf,
 
         while (*kiter) {
             if (strcmp(*kiter, "quality") == 0) {
-                char* endptr = NULL;
-                quality = strtol(*viter, &endptr, 10);
-
-                if (endptr == *viter) {
-                    g_set_error(error, GDK_PIXBUF_ERROR, GDK_PIXBUF_ERROR_BAD_OPTION,
-                                "JPEG quality must be a value between 0 and 100; value “%s” could not be parsed.",
-                                *viter);
-
-                    retval = FALSE;
-                    goto cleanup;
-                }
-
-                if (quality < 0 || quality > 100) {
-                    /* This is a user-visible error;
-                     * lets people skip the range-checking
-                     * in their app.
-                     */
-                    g_set_error(error, GDK_PIXBUF_ERROR, GDK_PIXBUF_ERROR_BAD_OPTION,
-                                "JPEG quality must be a value between 0 and 100; value “%d” is not allowed.", quality);
-
+                quality = jpeg_parse_save_number(*kiter, *viter, 0, 100, error);
+                if (quality < 0) {
                     retval = FALSE;
                     goto cleanup;
                 }
             }
             else if (strcmp(*kiter, "x-dpi") == 0) {
-                char* endptr = NULL;
-                x_density = strtol(*viter, &endptr, 10);
-                if (endptr == *viter)
-                    x_density = -1;
-
-                if (x_density <= 0 || x_density > 65535) {
-                    /* This is a user-visible error;
-                     * lets people skip the range-checking
-                     * in their app.
-                     */
-                    g_set_error(error, GDK_PIXBUF_ERROR, GDK_PIXBUF_ERROR_BAD_OPTION,
-                                "JPEG x-dpi must be a value between 1 and 65535; value “%s” is not allowed.", *viter);
-
+                x_density = jpeg_parse_save_number(*kiter, *viter, 1, 65535, error);
+                if (x_density < 0) {
                     retval = FALSE;
                     goto cleanup;
                 }
             }
             else if (strcmp(*kiter, "y-dpi") == 0) {
-                char* endptr = NULL;
-                y_density = strtol(*viter, &endptr, 10);
-                if (endptr == *viter)
-                    y_density = -1;
-
-                if (y_density <= 0 || y_density > 65535) {
-                    /* This is a user-visible error;
-                     * lets people skip the range-checking
-                     * in their app.
-                     */
-                    g_set_error(error, GDK_PIXBUF_ERROR, GDK_PIXBUF_ERROR_BAD_OPTION,
-                                "JPEG y-dpi must be a value between 1 and 65535; value “%s” is not allowed.", *viter);
-
+                y_density = jpeg_parse_save_number(*kiter, *viter, 1, 65535, error);
+                if (y_density < 0) {
                     retval = FALSE;
                     goto cleanup;
                 }
