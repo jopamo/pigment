@@ -1176,6 +1176,8 @@ out:
 /* Save */
 
 #define TO_FUNCTION_BUF_SIZE 4096
+/* APP2 payload capacity after the 14-byte ICC header. */
+#define ICC_CHUNK_SIZE 0xffef
 
 typedef struct {
     struct jpeg_destination_mgr pub;
@@ -1251,7 +1253,7 @@ static gboolean real_save_jpeg(GdkPixbuf* pixbuf,
     int x_density = 0;
     int y_density = 0;
     gchar* icc_profile = NULL;
-    gchar* data;
+    gsize row_bytes;
     gint retval = TRUE;
     gsize icc_profile_size = 0;
 
@@ -1327,7 +1329,7 @@ static gboolean real_save_jpeg(GdkPixbuf* pixbuf,
                 /* decode from base64 */
                 g_free(icc_profile);
                 icc_profile = (gchar*)g_base64_decode(*viter, &icc_profile_size);
-                if (icc_profile_size < 127 || icc_profile_size > (gsize)255 * 0xffef) {
+                if (icc_profile_size < 127 || icc_profile_size > (gsize)255 * ICC_CHUNK_SIZE) {
                     /* This is a user-visible error */
                     g_set_error(error, GDK_PIXBUF_ERROR, GDK_PIXBUF_ERROR_BAD_OPTION,
                                 "Color profile has invalid length “%" G_GSIZE_FORMAT "”.", icc_profile_size);
@@ -1356,10 +1358,12 @@ static gboolean real_save_jpeg(GdkPixbuf* pixbuf,
     g_assert(rowstride >= 0);
     g_assert(n_channels >= 0);
 
-    /* Allocate a small buffer to convert image data,
-     * and a larger buffer if doing to_callback save.
-     */
-    buf = g_try_malloc_n(w, 3);
+    /* Markers precede scanlines. Their shared scratch must survive a write error
+     * jumping back from libjpeg, so establish ownership before sigsetjmp. */
+    if (g_size_checked_mul(&row_bytes, w, 3)) {
+        gsize marker_bytes = icc_profile ? 14 + MIN(icc_profile_size, (gsize)ICC_CHUNK_SIZE) : 0;
+        buf = g_try_malloc(MAX(row_bytes, marker_bytes));
+    }
     if (!buf) {
         g_set_error_literal(error, GDK_PIXBUF_ERROR, GDK_PIXBUF_ERROR_INSUFFICIENT_MEMORY,
                             "Couldn’t allocate memory for loading JPEG file");
@@ -1422,30 +1426,16 @@ static gboolean real_save_jpeg(GdkPixbuf* pixbuf,
 
     /* write ICC profile data */
     if (icc_profile != NULL) {
-        /* optimise for the common case where only one APP2 segment is required */
-        if (icc_profile_size <= 0xffef) {
-            data = g_new(gchar, icc_profile_size + 14);
-            memcpy(data, "ICC_PROFILE\000\001\001", 14);
-            memcpy(data + 14, icc_profile, icc_profile_size);
-            jpeg_write_marker(&cinfo, JPEG_APP0 + 2, (const JOCTET*)data, icc_profile_size + 14);
-            g_free(data);
-        }
-        else {
-            guint segments;
-            gsize offset = 0;
-
-            segments = (icc_profile_size + 0xffef - 1) / 0xffef;
-            data = g_new(gchar, 0xffff);
-            memcpy(data, "ICC_PROFILE\000", 12);
-            data[13] = segments;
-            for (guint segment_index = 1; segment_index <= segments; segment_index++) {
-                gsize size = MIN(icc_profile_size - offset, (gsize)0xffef);
-                data[12] = segment_index;
-                memcpy(data + 14, icc_profile + offset, size);
-                jpeg_write_marker(&cinfo, JPEG_APP0 + 2, (const JOCTET*)data, size + 14);
-                offset += size;
-            }
-            g_free(data);
+        guint segments = (icc_profile_size + ICC_CHUNK_SIZE - 1) / ICC_CHUNK_SIZE;
+        gsize offset = 0;
+        memcpy(buf, "ICC_PROFILE", 12);
+        buf[13] = segments;
+        for (guint i = 1; i <= segments; i++) {
+            gsize size = MIN(icc_profile_size - offset, (gsize)ICC_CHUNK_SIZE);
+            buf[12] = i;
+            memcpy(buf + 14, icc_profile + offset, size);
+            jpeg_write_marker(&cinfo, JPEG_APP0 + 2, buf, size + 14);
+            offset += size;
         }
     }
 
@@ -1454,7 +1444,7 @@ static gboolean real_save_jpeg(GdkPixbuf* pixbuf,
          * libjpeg an owned row and borrow the source again for the next one. */
         const guchar* src = gdk_pixbuf_read_pixels(pixbuf) + (gsize)cinfo.next_scanline * rowstride;
         if (n_channels == 3)
-            memcpy(buf, src, (gsize)w * 3);
+            memcpy(buf, src, row_bytes);
         else {
             for (int j = 0; j < w; j++, src += n_channels)
                 memcpy(buf + (gsize)j * 3, src, 3);
