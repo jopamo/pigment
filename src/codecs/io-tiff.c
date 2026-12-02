@@ -873,7 +873,8 @@ static gboolean gdk_pixbuf__tiff_image_save_to_callback(GdkPixbufSaveFunc save_f
         }
     }
 
-    if (y < height) {
+    /* TIFFClose has no return value; check pending strip and directory writes first. */
+    if (y < height || !TIFFFlush(tiff)) {
         g_set_error_literal(error, GDK_PIXBUF_ERROR, GDK_PIXBUF_ERROR_FAILED, "Failed to write TIFF data");
         retval = FALSE;
         goto cleanup;
