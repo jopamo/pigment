@@ -460,6 +460,128 @@ static gboolean declarations(ParseSession* session,
     return TRUE;
 }
 
+/* Short values stay in the rule frame. Reserve the terminator along with
+ * each piece; only publish a C string after the complete declaration. */
+typedef struct {
+    char short_text[64];
+    char* text;
+    size_t length;
+    lxa_buffer_t overflow;
+} PropertyText;
+
+static gboolean value_piece(PropertyText* value, const void* bytes, size_t length) {
+    if (length > RSVG_MAX_CSS_SIZE - value->length)
+        return FALSE;
+    size_t end = value->length + length;
+    if (end >= sizeof(value->short_text)) {
+        if (end >= value->overflow.capacity && lxa_buffer_reserve(&value->overflow, end + 1) != LXA_OK)
+            return FALSE;
+        if (value->length < sizeof(value->short_text))
+            memcpy(value->overflow.data, value->short_text, value->length);
+        value->text = (char*)value->overflow.data;
+    }
+    if (length)
+        memcpy(value->text + value->length, bytes, length);
+    value->length = end;
+    return TRUE;
+}
+
+/* The tokenizer already recognized a dimension. Keep the original numeric
+ * prefix (not a double-to-string conversion), including a valid exponent. */
+static size_t dimension_prefix(const uint8_t* p, size_t n) {
+    size_t i = 0;
+    if (i < n && (p[i] == '-' || p[i] == '+'))
+        i++;
+    while (i < n && g_ascii_isdigit(p[i]))
+        i++;
+    if (i < n && p[i] == '.') {
+        i++;
+        while (i < n && g_ascii_isdigit(p[i]))
+            i++;
+    }
+    if (i < n && (p[i] == 'e' || p[i] == 'E')) {
+        size_t j = i + 1;
+        if (j < n && (p[j] == '-' || p[j] == '+'))
+            j++;
+        if (j < n && g_ascii_isdigit(p[j])) {
+            do
+                j++;
+            while (j < n && g_ascii_isdigit(p[j]));
+            i = j;
+        }
+    }
+    return i;
+}
+
+static gboolean property_text(ParseSession* session,
+                              lxa_css_tokens_t* tokens,
+                              lxa_span_t source,
+                              const Declaration* decl,
+                              PropertyText* value) {
+    value->text = value->short_text;
+    value->length = 0;
+    size_t end = 0;
+    for (size_t i = decl->first; i < decl->after; i++) {
+        lxa_css_token_t token;
+        lxa_span_t cooked;
+        if (lxa_budget_charge(&session->budget, LXA_BUDGET_WORK, 1, NULL) != LXA_OK ||
+            lxa_css_tokens_get(tokens, i, &token, &cooked) != LXA_OK || token.offset < end ||
+            token.offset > source.length || token.length > source.length - token.offset)
+            return FALSE;
+        if (i != decl->first && end != token.offset && !value_piece(value, " ", 1))
+            return FALSE; /* Don't join tokens separated by a discarded comment. */
+        end = token.offset + token.length;
+        lxa_span_t raw = {source.data + token.offset, token.length};
+        switch (token.kind) {
+            case LXA_CSS_HASH:
+                if (!value_piece(value, "#", 1))
+                    return FALSE;
+                break;
+            case LXA_CSS_IDENT:
+                break;
+            case LXA_CSS_FUNCTION:
+                if (keyword(cooked, "url"))
+                    cooked = (lxa_span_t){(const uint8_t*)"url", 3};
+                if (!value_piece(value, cooked.data, cooked.length))
+                    return FALSE;
+                cooked = (lxa_span_t){(const uint8_t*)"(", 1};
+                break;
+            case LXA_CSS_DIMENSION: {
+                if (lxa_budget_charge(&session->budget, LXA_BUDGET_WORK, raw.length, NULL) != LXA_OK)
+                    return FALSE;
+                size_t n = dimension_prefix(raw.data, raw.length);
+                if (!n || n == raw.length || !value_piece(value, raw.data, n))
+                    return FALSE;
+                break;
+            }
+            case LXA_CSS_URL: {
+                if (lxa_budget_charge(&session->budget, LXA_BUDGET_WORK, cooked.length, NULL) != LXA_OK)
+                    return FALSE;
+                size_t j = 0;
+                while (j < cooked.length && cooked.data[j] > ' ' && !strchr("()'\"\\", cooked.data[j]))
+                    j++;
+                if (!j || j != cooked.length) {
+                    cooked = raw;
+                    break;
+                }
+                if (!value_piece(value, "url(", 4) || !value_piece(value, cooked.data, j))
+                    return FALSE;
+                cooked = (lxa_span_t){(const uint8_t*)")", 1};
+                break;
+            }
+            case LXA_CSS_WHITESPACE:
+                cooked = (lxa_span_t){(const uint8_t*)" ", 1};
+                break;
+            default:
+                cooked = raw;
+        }
+        if (!value_piece(value, cooked.data, cooked.length))
+            return FALSE;
+    }
+    value->text[value->length] = '\0';
+    return TRUE;
+}
+
 static gboolean emit_rule(ParseSession* session,
                           lxa_css_tokens_t* tokens,
                           lxa_css_blocks_t* blocks,
@@ -469,7 +591,7 @@ static gboolean emit_rule(ParseSession* session,
     Declarations list = {0};
     lxa_vector_t commas;
     size_t selector_count = rule->first < rule->end;
-    lxa_buffer_t value;
+    PropertyText value;
     char key[RSVG_MAX_CSS_SELECTOR_LENGTH + 1];
     gboolean ok = FALSE;
     if (++session->rules > RSVG_MAX_CSS_RULES)
@@ -485,9 +607,10 @@ static gboolean emit_rule(ParseSession* session,
     }
     if (lxa_vector_init(&list.rest, allocator, sizeof(Declaration)) != LXA_OK)
         goto selectors_done;
-    if (lxa_vector_bind_budget(&list.rest, &session->budget) != LXA_OK || lxa_buffer_init(&value, allocator) != LXA_OK)
+    if (lxa_vector_bind_budget(&list.rest, &session->budget) != LXA_OK ||
+        lxa_buffer_init(&value.overflow, allocator) != LXA_OK)
         goto declarations_done;
-    if (lxa_buffer_bind_budget(&value, &session->budget) != LXA_OK)
+    if (lxa_buffer_bind_budget(&value.overflow, &session->budget) != LXA_OK)
         goto value_done;
     if (!declarations(session, tokens, blocks, (RuleFrame){rule->end + 1, rule->body_after}, &list))
         goto value_done;
@@ -503,8 +626,7 @@ static gboolean emit_rule(ParseSession* session,
         if (session->document_order)
             *session->document_order = session->source_order;
         if (lxa_css_tokens_get(tokens, decl->name, &token, &name) != LXA_OK || name.length == 0 ||
-            name.length > RSVG_MAX_CSS_SIZE ||
-            lxa_css_value_text(tokens, blocks, decl->first, decl->after, source, RSVG_MAX_CSS_SIZE, &value) != LXA_OK)
+            name.length > RSVG_MAX_CSS_SIZE || !property_text(session, tokens, source, decl, &value))
             goto value_done;
         size_t first = rule->first;
         for (size_t s = 0; s < selector_count; s++) {
@@ -533,14 +655,13 @@ static gboolean emit_rule(ParseSession* session,
             else
                 session->new_user_retained = next_retained;
             char* property = g_strndup((const char*)name.data, name.length);
-            rsvg_css_define_style(session->props, key, property, (const char*)value.data, decl->important,
-                                  session->source_order);
+            rsvg_css_define_style(session->props, key, property, value.text, decl->important, session->source_order);
             g_free(property);
         }
     }
     ok = TRUE;
 value_done:
-    lxa_buffer_destroy(&value);
+    lxa_buffer_destroy(&value.overflow);
 declarations_done:
     lxa_vector_destroy(&list.rest);
 selectors_done:
