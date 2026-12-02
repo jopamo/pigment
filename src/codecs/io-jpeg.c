@@ -1242,11 +1242,7 @@ static gboolean real_save_jpeg(GdkPixbuf* pixbuf,
 
     struct jpeg_compress_struct cinfo;
     guchar* buf = NULL;
-    guchar* ptr;
-    guchar* pixels = NULL;
-    JSAMPROW* jbuf;
     volatile int quality = 75; /* default; must be between 0 and 100 */
-    int i, j;
     int w, h = 0;
     int rowstride = 0;
     int n_channels;
@@ -1353,7 +1349,6 @@ static gboolean real_save_jpeg(GdkPixbuf* pixbuf,
 
     w = gdk_pixbuf_get_width(pixbuf);
     h = gdk_pixbuf_get_height(pixbuf);
-    pixels = gdk_pixbuf_get_pixels(pixbuf);
 
     /* Guaranteed by the caller. */
     g_assert(w >= 0);
@@ -1364,7 +1359,7 @@ static gboolean real_save_jpeg(GdkPixbuf* pixbuf,
     /* Allocate a small buffer to convert image data,
      * and a larger buffer if doing to_callback save.
      */
-    buf = g_try_malloc(w * 3 * sizeof(guchar));
+    buf = g_try_malloc_n(w, 3);
     if (!buf) {
         g_set_error_literal(error, GDK_PIXBUF_ERROR, GDK_PIXBUF_ERROR_INSUFFICIENT_MEMORY,
                             "Couldn’t allocate memory for loading JPEG file");
@@ -1454,24 +1449,22 @@ static gboolean real_save_jpeg(GdkPixbuf* pixbuf,
         }
     }
 
-    /* get the start pointer */
-    ptr = pixels;
-    /* go one scanline at a time... and save */
-    i = 0;
     while (cinfo.next_scanline < cinfo.image_height) {
-        /* convert scanline from ARGB to RGB packed */
-        for (j = 0; j < w; j++)
-            memcpy(&(buf[j * 3]), &(ptr[(gsize)i * rowstride + j * n_channels]), 3);
+        /* The output callback may replace the pixbuf's backing storage. Pass
+         * libjpeg an owned row and borrow the source again for the next one. */
+        const guchar* src = gdk_pixbuf_read_pixels(pixbuf) + (gsize)cinfo.next_scanline * rowstride;
+        if (n_channels == 3)
+            memcpy(buf, src, (gsize)w * 3);
+        else {
+            for (int j = 0; j < w; j++, src += n_channels)
+                memcpy(buf + (gsize)j * 3, src, 3);
+        }
 
-        /* write scanline */
-        jbuf = (JSAMPROW*)(&buf);
-        if (jpeg_write_scanlines(&cinfo, jbuf, 1) == 0) {
+        if (jpeg_write_scanlines(&cinfo, &buf, 1) == 0) {
             jpeg_destroy_compress(&cinfo);
             retval = FALSE;
             goto cleanup;
         }
-
-        i++;
     }
 
     /* finish off */
