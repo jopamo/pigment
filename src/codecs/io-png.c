@@ -39,15 +39,17 @@
 
 #define DEFAULT_FILL_COLOR 0x979899ff
 
-static gboolean setup_png_transformations(png_structp png_read_ptr,
-                                          png_infop png_info_ptr,
-                                          GError** error,
-                                          png_uint_32* width_p,
-                                          png_uint_32* height_p,
-                                          int* color_type_p) {
+/* Return the number of read passes, or zero on error. */
+static int setup_png_transformations(png_structp png_read_ptr,
+                                     png_infop png_info_ptr,
+                                     GError** error,
+                                     png_uint_32* width_p,
+                                     png_uint_32* height_p,
+                                     int* color_type_p) {
     png_uint_32 width, height;
     int bit_depth, color_type, interlace_type, compression_type, filter_type;
     int channels;
+    int passes = 1;
 
     /* Get the image info */
 
@@ -58,7 +60,7 @@ static gboolean setup_png_transformations(png_structp png_read_ptr,
     if (bit_depth < 1 || bit_depth > 16) {
         g_set_error_literal(error, GDK_PIXBUF_ERROR, GDK_PIXBUF_ERROR_CORRUPT_IMAGE,
                             "Bits per channel of PNG image is invalid.");
-        return FALSE;
+        return 0;
     }
     png_get_IHDR(png_read_ptr, png_info_ptr, &width, &height, &bit_depth, &color_type, &interlace_type,
                  &compression_type, &filter_type);
@@ -100,7 +102,7 @@ static gboolean setup_png_transformations(png_structp png_read_ptr,
 
     /* If interlaced, handle that */
     if (interlace_type != PNG_INTERLACE_NONE) {
-        png_set_interlace_handling(png_read_ptr);
+        passes = png_set_interlace_handling(png_read_ptr);
     }
 
     /* Update the info the reflect our transformations */
@@ -118,28 +120,28 @@ static gboolean setup_png_transformations(png_structp png_read_ptr,
     if (width == 0 || height == 0) {
         g_set_error_literal(error, GDK_PIXBUF_ERROR, GDK_PIXBUF_ERROR_CORRUPT_IMAGE,
                             "Transformed PNG has zero width or height.");
-        return FALSE;
+        return 0;
     }
 
     if (bit_depth != 8) {
         g_set_error_literal(error, GDK_PIXBUF_ERROR, GDK_PIXBUF_ERROR_CORRUPT_IMAGE,
                             "Bits per channel of transformed PNG is not 8.");
-        return FALSE;
+        return 0;
     }
 
     if (!(color_type == PNG_COLOR_TYPE_RGB || color_type == PNG_COLOR_TYPE_RGB_ALPHA)) {
         g_set_error_literal(error, GDK_PIXBUF_ERROR, GDK_PIXBUF_ERROR_CORRUPT_IMAGE,
                             "Transformed PNG not RGB or RGBA.");
-        return FALSE;
+        return 0;
     }
 
     channels = png_get_channels(png_read_ptr, png_info_ptr);
     if (!(channels == 3 || channels == 4)) {
         g_set_error_literal(error, GDK_PIXBUF_ERROR, GDK_PIXBUF_ERROR_CORRUPT_IMAGE,
                             "Transformed PNG has unsupported number of channels, must be 3 or 4.");
-        return FALSE;
+        return 0;
     }
-    return TRUE;
+    return passes;
 }
 
 static void png_simple_error_callback(png_structp png_save_ptr, png_const_charp error_msg) G_GNUC_NORETURN;
@@ -214,9 +216,9 @@ static GdkPixbuf* gdk_pixbuf__png_image_load(FILE* f, GError** error) {
     png_infop info_ptr;
     png_textp text_ptr;
     gint ctype;
-    png_uint_32 i;
     png_uint_32 w, h;
-    png_bytepp volatile rows = NULL;
+    png_bytep pixels;
+    int passes;
     gint num_texts;
     gchar* key;
     gchar* value;
@@ -230,7 +232,6 @@ static GdkPixbuf* gdk_pixbuf__png_image_load(FILE* f, GError** error) {
     gchar* density_str;
     guint32 retval;
     gint compression_type;
-    gpointer ptr;
 
 #ifdef PNG_USER_MEM_SUPPORTED
     png_ptr = png_create_read_struct_2(PNG_LIBPNG_VER_STRING, error, png_simple_error_callback,
@@ -249,8 +250,6 @@ static GdkPixbuf* gdk_pixbuf__png_image_load(FILE* f, GError** error) {
     }
 
     if (setjmp(png_jmpbuf(png_ptr))) {
-        g_free(rows);
-
         if (pixbuf)
             g_object_unref(pixbuf);
 
@@ -261,7 +260,8 @@ static GdkPixbuf* gdk_pixbuf__png_image_load(FILE* f, GError** error) {
     png_init_io(png_ptr, f);
     png_read_info(png_ptr, info_ptr);
 
-    if (!setup_png_transformations(png_ptr, info_ptr, error, &w, &h, &ctype)) {
+    passes = setup_png_transformations(png_ptr, info_ptr, error, &w, &h, &ctype);
+    if (passes == 0) {
         png_destroy_read_struct(&png_ptr, &info_ptr, NULL);
         return NULL;
     }
@@ -295,19 +295,11 @@ static GdkPixbuf* gdk_pixbuf__png_image_load(FILE* f, GError** error) {
 
     gdk_pixbuf_fill(pixbuf, DEFAULT_FILL_COLOR);
 
-    rows = g_try_new(png_bytep, h);
-    if (rows == NULL) {
-        g_set_error_literal(error, GDK_PIXBUF_ERROR, GDK_PIXBUF_ERROR_INSUFFICIENT_MEMORY,
-                            "Insufficient memory to load PNG file");
-        g_object_unref(pixbuf);
-        png_destroy_read_struct(&png_ptr, &info_ptr, NULL);
-        return NULL;
+    pixels = gdk_pixbuf_get_pixels(pixbuf);
+    for (int pass = 0; pass < passes; pass++) {
+        for (png_uint_32 y = 0; y < h; y++)
+            png_read_row(png_ptr, pixels + (gsize)y * rowstride, NULL);
     }
-
-    for (i = 0, ptr = gdk_pixbuf_get_pixels(pixbuf); i < h; i++, ptr = (guchar*)ptr + rowstride)
-        rows[i] = ptr;
-
-    png_read_image(png_ptr, rows);
     png_read_end(png_ptr, info_ptr);
 
     if (png_get_text(png_ptr, info_ptr, &text_ptr, &num_texts)) {
@@ -343,7 +335,6 @@ static GdkPixbuf* gdk_pixbuf__png_image_load(FILE* f, GError** error) {
     }
 #endif
 
-    g_free(rows);
     png_destroy_read_struct(&png_ptr, &info_ptr, NULL);
 
     return pixbuf;
