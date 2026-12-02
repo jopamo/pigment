@@ -34,9 +34,7 @@ Known bugs:
 */
 
 #include "config.h"
-#include <stdio.h>
-#include <stdlib.h>
-#include <unistd.h>
+#include <limits.h>
 #include <string.h>
 #include <errno.h>
 #include "gdk-pixbuf-io.h"
@@ -785,110 +783,83 @@ static gboolean gdk_pixbuf__ico_image_load_increment(gpointer data, const guchar
 
 /* saving ICOs */
 
-static gint write8(FILE* f, guint8* data, gint count) {
-    gint bytes;
-    gint written;
-
-    written = 0;
-    while (count > 0) {
-        bytes = fwrite((char*)data, sizeof(char), count, f);
-        if (bytes <= 0)
-            break;
-        count -= bytes;
-        data += bytes;
-        written += bytes;
-    }
-
-    return written;
+static void put_le16(guchar* dst, guint16 value) {
+    value = GUINT16_TO_LE(value);
+    memcpy(dst, &value, sizeof(value));
 }
 
-static gint write16(FILE* f, guint16* data, gint count) {
-    gint i;
-
-    for (i = 0; i < count; i++)
-        data[i] = GUINT16_TO_LE(data[i]);
-
-    return write8(f, (guint8*)data, count * 2);
+static void put_le32(guchar* dst, guint32 value) {
+    value = GUINT32_TO_LE(value);
+    memcpy(dst, &value, sizeof(value));
 }
 
-static gint write32(FILE* f, guint32* data, gint count) {
-    gint i;
+static gboolean save_icon(GdkPixbufSaveFunc save_func,
+                          gpointer user_data,
+                          GdkPixbuf* pixbuf,
+                          gint depth,
+                          gint hot_x,
+                          gint hot_y,
+                          GError** error) {
+    const gint width = gdk_pixbuf_get_width(pixbuf), height = gdk_pixbuf_get_height(pixbuf);
+    const gboolean cursor = hot_x >= 0 && hot_y >= 0;
+    const guint dib_offset = 6 + 16;
+    guint xor_stride, and_stride, dib_size, size;
+    guchar *buffer, *colors, *mask, *and, *xor;
+    const guchar *pixels, *p;
+    gint n_channels, rowstride, v, x, y;
+    gboolean saved;
 
-    for (i = 0; i < count; i++)
-        data[i] = GUINT32_TO_LE(data[i]);
-
-    return write8(f, (guint8*)data, count * 4);
-}
-
-typedef struct _IconEntry IconEntry;
-struct _IconEntry {
-    gint width;
-    gint height;
-    gint depth;
-    gint hot_x;
-    gint hot_y;
-
-    guint xor_rowstride;
-    guint8* xor;
-    guint and_rowstride;
-    guint8* and;
-};
-
-static gboolean fill_entry(IconEntry* icon, GdkPixbuf* pixbuf, gint hot_x, gint hot_y, GError** error) {
-    guchar *p, *pixels, *and, *xor;
-    gint n_channels, v, x, y;
-
-    if (icon->width > 256 || icon->height > 256) {
+    if (width > 256 || height > 256) {
         g_set_error_literal(error, GDK_PIXBUF_ERROR, GDK_PIXBUF_ERROR_BAD_OPTION, "Image too large to be saved as ICO");
         return FALSE;
     }
-
-    if (hot_x > -1 && hot_y > -1) {
-        icon->hot_x = hot_x;
-        icon->hot_y = hot_y;
-        if (icon->hot_x >= icon->width || icon->hot_y >= icon->height) {
-            g_set_error_literal(error, GDK_PIXBUF_ERROR, GDK_PIXBUF_ERROR_BAD_OPTION, "Cursor hotspot outside image");
-            return FALSE;
-        }
+    if (cursor && (hot_x >= width || hot_y >= height)) {
+        g_set_error_literal(error, GDK_PIXBUF_ERROR, GDK_PIXBUF_ERROR_BAD_OPTION, "Cursor hotspot outside image");
+        return FALSE;
     }
-    else {
-        icon->hot_x = -1;
-        icon->hot_y = -1;
+    if (depth != 16 && depth != 24 && depth != 32) {
+        g_set_error(error, GDK_PIXBUF_ERROR, GDK_PIXBUF_ERROR_BAD_OPTION, "Unsupported depth for ICO file: %d", depth);
+        return FALSE;
     }
 
-    switch (icon->depth) {
-        case 32:
-            icon->xor_rowstride = icon->width * 4;
-            break;
-        case 24:
-            icon->xor_rowstride = icon->width * 3;
-            break;
-        case 16:
-            icon->xor_rowstride = icon->width * 2;
-            break;
-        default:
-            g_set_error(error, GDK_PIXBUF_ERROR, GDK_PIXBUF_ERROR_BAD_OPTION, "Unsupported depth for ICO file: %d",
-                        icon->depth);
-            return FALSE;
+    /* Dimensions and depth bound both DWORD-aligned planes. Zero the padding and mask bits. */
+    xor_stride = ((width * (depth / 8)) + 3) & ~3u;
+    and_stride = ((width + 31) / 32) * 4;
+    dib_size = INFOHEADER_SIZE + (xor_stride + and_stride) * height;
+    size = dib_offset + dib_size;
+    buffer = g_try_malloc0(size);
+    if (!buffer) {
+        g_set_error_literal(error, GDK_PIXBUF_ERROR, GDK_PIXBUF_ERROR_INSUFFICIENT_MEMORY,
+                            "Insufficient memory to save ICO");
+        return FALSE;
     }
 
-    if ((icon->xor_rowstride % 4) != 0)
-        icon->xor_rowstride = 4 * ((icon->xor_rowstride / 4) + 1);
-    icon->xor = g_new0(guchar, icon->xor_rowstride * icon->height);
+    /* Single ICO/CUR directory entry, followed by its bitmap header. */
+    put_le16(buffer + 2, cursor ? 2 : 1);
+    put_le16(buffer + 4, 1);
+    buffer[6] = width == 256 ? 0 : width;
+    buffer[7] = height == 256 ? 0 : height;
+    put_le16(buffer + 10, cursor ? hot_x : 1);
+    put_le16(buffer + 12, cursor ? hot_y : depth);
+    put_le32(buffer + 14, dib_size);
+    put_le32(buffer + 18, dib_offset);
+    put_le32(buffer + dib_offset, INFOHEADER_SIZE);
+    put_le32(buffer + dib_offset + 4, width);
+    put_le32(buffer + dib_offset + 8, height * 2);
+    put_le16(buffer + dib_offset + 12, 1);
+    put_le16(buffer + dib_offset + 14, depth);
 
-    icon->and_rowstride = (icon->width + 7) / 8;
-    if ((icon->and_rowstride % 4) != 0)
-        icon->and_rowstride = 4 * ((icon->and_rowstride / 4) + 1);
-    icon->and = g_new0(guchar, icon->and_rowstride * icon->height);
-
-    pixels = gdk_pixbuf_get_pixels(pixbuf);
+    colors = buffer + dib_offset + INFOHEADER_SIZE;
+    mask = colors + xor_stride * height;
+    pixels = gdk_pixbuf_read_pixels(pixbuf);
     n_channels = gdk_pixbuf_get_n_channels(pixbuf);
-    for (y = 0; y < icon->height; y++) {
-        p = pixels + (gsize)gdk_pixbuf_get_rowstride(pixbuf) * (icon->height - 1 - y);
-        and = icon->and + icon->and_rowstride * y;
-        xor = icon->xor + icon->xor_rowstride * y;
-        for (x = 0; x < icon->width; x++) {
-            switch (icon->depth) {
+    rowstride = gdk_pixbuf_get_rowstride(pixbuf);
+    for (y = 0; y < height; y++) {
+        p = pixels + (gsize)rowstride * (height - 1 - y);
+        and = mask + and_stride * y;
+        xor = colors + xor_stride * y;
+        for (x = 0; x < width; x++) {
+            switch (depth) {
                 case 32:
                     xor[0] = p[2];
                     xor[1] = p[1];
@@ -925,79 +896,9 @@ static gboolean fill_entry(IconEntry* icon, GdkPixbuf* pixbuf, gint hot_x, gint 
         }
     }
 
-    return TRUE;
-}
-
-static void free_entry(IconEntry* icon) {
-    g_free(icon->and);
-    g_free(icon->xor);
-    g_free(icon);
-}
-
-static void write_icon(FILE* f, const IconEntry* icon) {
-    guint8 bytes[4];
-    guint16 words[4];
-    guint32 dwords[6];
-    gint type;
-    gint size;
-
-    if (icon->hot_x > -1)
-        type = 2;
-    else
-        type = 1;
-
-    /* header */
-    words[0] = 0;
-    words[1] = type;
-    words[2] = 1;
-    write16(f, words, 3);
-
-    size = INFOHEADER_SIZE + icon->height * (icon->and_rowstride + icon->xor_rowstride);
-
-    /* directory entry */
-    if (icon->width == 256)
-        bytes[0] = 0;
-    else
-        bytes[0] = icon->width;
-    if (icon->height == 256)
-        bytes[1] = 0;
-    else
-        bytes[1] = icon->height;
-    bytes[2] = 0;
-    bytes[3] = 0;
-    write8(f, bytes, 4);
-    if (type == 1) {
-        words[0] = 1;
-        words[1] = icon->depth;
-    }
-    else {
-        words[0] = icon->hot_x;
-        words[1] = icon->hot_y;
-    }
-    write16(f, words, 2);
-    dwords[0] = size;
-    dwords[1] = 6 + 16;
-    write32(f, dwords, 2);
-
-    /* bitmap header */
-    dwords[0] = INFOHEADER_SIZE;
-    dwords[1] = icon->width;
-    dwords[2] = icon->height * 2;
-    write32(f, dwords, 3);
-    words[0] = 1;
-    words[1] = icon->depth;
-    write16(f, words, 2);
-    dwords[0] = 0;
-    dwords[1] = 0;
-    dwords[2] = 0;
-    dwords[3] = 0;
-    dwords[4] = 0;
-    dwords[5] = 0;
-    write32(f, dwords, 6);
-
-    /* image data */
-    write8(f, icon->xor, icon->xor_rowstride * icon->height);
-    write8(f, icon->and, icon->and_rowstride * icon->height);
+    saved = save_func((const gchar*)buffer, size, error, user_data);
+    g_free(buffer);
+    return saved;
 }
 
 /* Locale-independent signed integer string parser, base 10.
@@ -1032,17 +933,14 @@ static gboolean ascii_strtoll(const gchar* str, gint64 minimum, gint64 maximum, 
     return TRUE;
 }
 
-static gboolean gdk_pixbuf__ico_image_save(FILE* f, GdkPixbuf* pixbuf, gchar** keys, gchar** values, GError** error) {
-    gint hot_x, hot_y;
-    IconEntry* icon;
-
-    /* support only single-image ICOs for now */
-    icon = g_new0(IconEntry, 1);
-    icon->width = gdk_pixbuf_get_width(pixbuf);
-    icon->height = gdk_pixbuf_get_height(pixbuf);
-    icon->depth = gdk_pixbuf_get_has_alpha(pixbuf) ? 32 : 24;
-    hot_x = -1;
-    hot_y = -1;
+static gboolean gdk_pixbuf__ico_image_save_to_callback(GdkPixbufSaveFunc save_func,
+                                                       gpointer user_data,
+                                                       GdkPixbuf* pixbuf,
+                                                       gchar** keys,
+                                                       gchar** values,
+                                                       GError** error) {
+    gint hot_x = -1, hot_y = -1;
+    gint depth = gdk_pixbuf_get_has_alpha(pixbuf) ? 32 : 24;
 
     /* parse options */
     if (keys && *keys) {
@@ -1053,33 +951,23 @@ static gboolean gdk_pixbuf__ico_image_save(FILE* f, GdkPixbuf* pixbuf, gchar** k
             gint64 out;
             if (strcmp(*kiter, "depth") == 0) {
                 if (!ascii_strtoll(*viter, 1, 32, &out, error))
-                    goto fail;
-                icon->depth = out;
+                    return FALSE;
+                depth = out;
             }
             else if (strcmp(*kiter, "x_hot") == 0) {
                 if (!ascii_strtoll(*viter, G_MININT, G_MAXINT, &out, error))
-                    goto fail;
+                    return FALSE;
                 hot_x = out;
             }
             else if (strcmp(*kiter, "y_hot") == 0) {
                 if (!ascii_strtoll(*viter, G_MININT, G_MAXINT, &out, error))
-                    goto fail;
+                    return FALSE;
                 hot_y = out;
             }
         }
     }
 
-    if (!fill_entry(icon, pixbuf, hot_x, hot_y, error))
-        goto fail;
-
-    write_icon(f, icon);
-    free_entry(icon);
-
-    return TRUE;
-
-fail:
-    free_entry(icon);
-    return FALSE;
+    return save_icon(save_func, user_data, pixbuf, depth, hot_x, hot_y, error);
 }
 
 static gboolean gdk_pixbuf__ico_is_save_option_supported(const gchar* option_key) {
@@ -1100,7 +988,7 @@ MODULE_ENTRY(fill_vtable)(GdkPixbufModule* module) {
     module->begin_load = gdk_pixbuf__ico_image_begin_load;
     module->stop_load = gdk_pixbuf__ico_image_stop_load;
     module->load_increment = gdk_pixbuf__ico_image_load_increment;
-    module->save = gdk_pixbuf__ico_image_save;
+    module->save_to_callback = gdk_pixbuf__ico_image_save_to_callback;
     module->is_save_option_supported = gdk_pixbuf__ico_is_save_option_supported;
 }
 
