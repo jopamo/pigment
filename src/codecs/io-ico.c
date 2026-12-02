@@ -604,10 +604,6 @@ static void OneLineTransp(struct ico_progressive_state* context) {
 static void OneLine(struct ico_progressive_state* context) {
     context->LineDone = 0;
 
-    if (context->Lines >= context->Header.height * 2) {
-        return;
-    }
-
     if (context->Lines < context->Header.height) {
         if (context->Type == 32)
             OneLine32(context);
@@ -628,7 +624,7 @@ static void OneLine(struct ico_progressive_state* context) {
         OneLineTransp(context);
 
     context->Lines++;
-    if (context->Lines >= context->Header.height) {
+    if (context->Lines == context->Header.height) {
         context->Type = 1;
         context->LineWidth = context->Header.width / 8;
         if ((context->Header.width & 7) != 0)
@@ -636,6 +632,10 @@ static void OneLine(struct ico_progressive_state* context) {
         /* Pad to a 32 bit boundary */
         if (((context->LineWidth % 4) > 0))
             context->LineWidth = (context->LineWidth / 4) * 4 + 4;
+    }
+    else if (context->Lines == 2 * context->Header.height) {
+        g_clear_pointer(&context->HeaderBuf, g_free);
+        g_clear_pointer(&context->LineBuf, g_free);
     }
 
     {
@@ -694,6 +694,10 @@ static gboolean gdk_pixbuf__ico_image_load_increment(gpointer data, const guchar
             context->HeaderDone += BytesToCopy;
         }
         else {
+            /* The chosen image and its mask are complete; ignore later images. */
+            if (context->pixbuf != NULL && context->Lines == 2 * context->Header.height)
+                return TRUE;
+
             BytesToCopy = context->LineWidth - context->LineDone;
             if (BytesToCopy > size)
                 BytesToCopy = size;
