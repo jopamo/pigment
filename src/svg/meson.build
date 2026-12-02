@@ -42,7 +42,6 @@ lib_deps = [
   cairo_dep,
   cairo_png_dep,
   css_dep,
-  css_scan_dep,
   fontconfig_dep,
 ]
 if rooted_file_io

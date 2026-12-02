@@ -70,7 +70,7 @@ static void collect_styles(StyleMatches* matches, const char* target, guint spec
     }
 }
 
-RsvgCssEngine* rsvg_css_engine_new_with_allocator(RsvgHandle* ctx, const lxa_allocator_t* allocator) {
+RsvgCssEngine* rsvg_css_engine_new_with_allocator(RsvgHandle* ctx, const RsvgCssAllocator* allocator) {
     RsvgCssEngine* engine;
     if (allocator == NULL || allocator->allocate == NULL || allocator->resize == NULL || allocator->release == NULL)
         return NULL;
@@ -128,8 +128,18 @@ void rsvg_css_define_style(GHashTable* css_props,
     }
 }
 
+static void* scratch_alloc(void* context G_GNUC_UNUSED, size_t bytes) {
+    return g_try_malloc(bytes);
+}
+static void* scratch_resize(void* context G_GNUC_UNUSED, void* ptr, size_t bytes) {
+    return g_try_realloc(ptr, bytes);
+}
+static void scratch_release(void* context G_GNUC_UNUSED, void* ptr) {
+    g_free(ptr);
+}
+
 RsvgCssEngine* rsvg_css_engine_new(RsvgHandle* ctx) {
-    lxa_allocator_t allocator = lxa_allocator_default();
+    const RsvgCssAllocator allocator = {NULL, scratch_alloc, scratch_resize, scratch_release};
     return rsvg_css_engine_new_with_allocator(ctx, &allocator);
 }
 

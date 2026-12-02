@@ -8,7 +8,7 @@ It uses the existing `gdk-pixbuf-2.0` and `librsvg-2.0` library names, headers, 
 
 You need a C compiler, Meson 0.63+, Ninja, pkg-config, GLib 2.56+ (including GObject, GIO, and GModule), libpng, and libjpeg. The default Linux build also requires shared-mime-info.
 
-SVG builds additionally require Cairo, Pango, HarfBuzz, Fontconfig, libxml2, gio-unix-2.0, liblexa 0.1+ (allocation and resource budgets), and liblexa2 0.2+ (CSS tokenization).
+SVG builds additionally require Cairo, Pango, HarfBuzz, Fontconfig, libxml2, gio-unix-2.0, and liblexa2 0.2+ for CSS tokenization.
 
 Build with SVG support (the default):
 

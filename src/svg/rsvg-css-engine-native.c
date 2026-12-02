@@ -4,7 +4,6 @@
 
 #include <string.h>
 #include "liblexa2/css.h"
-#include "liblexa/base.h"
 
 #define RSVG_MAX_CSS_AGGREGATE (16u * RSVG_MAX_CSS_SIZE)
 #define RSVG_MAX_CSS_IMPORT_DEPTH 8
@@ -14,13 +13,77 @@ typedef struct {
     RsvgCssEngine* engine;
     GHashTable* props;
     GHashTable* imports; /* active URI keys, not a resource cache */
-    lxa_budget_t budget;
+    size_t input_left, memory_left, work_left, tokens_left;
     size_t rules, declarations;
     size_t new_user_retained;
     size_t source_order;
     size_t* document_order;
     gboolean document_sheet;
 } ParseSession;
+
+/* Nested imports share the session. Input and work are cumulative; release
+ * only the allocated scratch capacity when its owner finishes. */
+static gboolean take(size_t* left, size_t amount) {
+    if (amount > *left)
+        return FALSE;
+    *left -= amount;
+    return TRUE;
+}
+
+#define CSS_MEMORY_LIMIT (64u * 1024u * 1024u)
+#define CSS_TOKEN_BYTES (16u * 1024u * 1024u)
+#define CSS_NAME_BYTES (1024u * 1024u)
+#define CSS_BLOCK_DEPTH 4096u
+
+typedef struct {
+    ParseSession* session;
+    size_t stride, count, capacity; /* capacity in bytes, count in elements */
+    uint8_t* data;
+} Scratch;
+
+static gboolean reserve(Scratch* buffer, size_t needed) {
+    if (needed <= buffer->capacity)
+        return TRUE;
+    if (needed > CSS_MEMORY_LIMIT)
+        return FALSE;
+    size_t bytes = buffer->capacity ? buffer->capacity : 16;
+    while (bytes < needed)
+        bytes *= 2; /* Both the limit and each capacity are powers of two. */
+    ParseSession* session = buffer->session;
+    size_t growth = bytes - buffer->capacity;
+    if (growth > session->memory_left)
+        return FALSE;
+    const RsvgCssAllocator* a = &session->engine->allocator;
+    void* next = buffer->data ? a->resize(a->context, buffer->data, bytes) : a->allocate(a->context, bytes);
+    if (!next)
+        return FALSE;
+    session->memory_left -= growth;
+    buffer->data = next;
+    buffer->capacity = bytes;
+    return TRUE;
+}
+
+static gboolean push(Scratch* buffer, const void* item) {
+    /* count * stride <= capacity <= CSS_MEMORY_LIMIT; strides are fixed, small record sizes. */
+    size_t used = buffer->count * buffer->stride;
+    if (!reserve(buffer, used + buffer->stride))
+        return FALSE;
+    memcpy(buffer->data + used, item, buffer->stride);
+    buffer->count++;
+    return TRUE;
+}
+
+static void* entry_at(const Scratch* buffer, size_t index) {
+    return index < buffer->count ? buffer->data + index * buffer->stride : NULL;
+}
+
+static void drop(Scratch* buffer) {
+    if (buffer->data) {
+        const RsvgCssAllocator* a = &buffer->session->engine->allocator;
+        a->release(a->context, buffer->data);
+        buffer->session->memory_left += buffer->capacity;
+    }
+}
 
 typedef struct {
     size_t at, after;
@@ -34,9 +97,9 @@ typedef struct {
 
 static gboolean parse_sheet(ParseSession* session, const char* source, size_t length, unsigned depth);
 
-static gboolean keyword(lxa_span_t text, const char* word) {
+static gboolean keyword(lxa2_span text, const char* word) {
     size_t length = strlen(word);
-    if (text.length != length)
+    if (text.size != length)
         return FALSE;
     for (size_t i = 0; i < length; i++) {
         uint8_t c = text.data[i];
@@ -54,53 +117,51 @@ typedef struct {
 } SheetToken;
 
 typedef struct {
-    lxa_span_t source;
-    lxa_vector_t entries;
-    lxa_buffer_t decoded;
+    lxa2_span source;
+    Scratch entries;
+    Scratch decoded;
 } SheetTokens;
 
 static lxa2_status collect_token(void* context, const lxa2_css_token* token) {
     SheetTokens* sheet = context;
-    lxa_budget_t* budget = sheet->decoded.budget;
+    ParseSession* session = sheet->entries.session;
     size_t offset = token->spelling.size ? (size_t)(token->spelling.data - sheet->source.data) : 0;
     size_t bytes = token->spelling.size, length = token->end - token->begin;
     size_t detail = token->kind == LXA2_CSS_DIMENSION ? offset - token->begin : token->delimiter;
     if ((token->flags & LXA2_CSS_DECODE) && lxa2_css_decode(token->spelling, NULL, 0, &bytes) != LXA2_OK)
         return LXA2_LIMIT;
-    if (lxa_budget_charge(budget, LXA_BUDGET_TOKENS, 1, NULL) != LXA_OK ||
-        lxa_budget_charge(budget, LXA_BUDGET_WORK, 1 + length + bytes, NULL) != LXA_OK ||
-        lxa_budget_check_item(budget, LXA_BUDGET_TOKEN_BYTES, length, NULL) != LXA_OK ||
-        lxa_budget_check_item(budget, LXA_BUDGET_TOKEN_BYTES, bytes, NULL) != LXA_OK)
+    if (!take(&session->tokens_left, 1) || !take(&session->work_left, 1 + length + bytes) || length > CSS_TOKEN_BYTES ||
+        bytes > CSS_TOKEN_BYTES)
         return LXA2_LIMIT;
     if ((token->kind == LXA2_CSS_IDENT || token->kind == LXA2_CSS_FUNCTION || token->kind == LXA2_CSS_AT ||
          token->kind == LXA2_CSS_HASH || token->kind == LXA2_CSS_DIMENSION) &&
-        lxa_budget_check_item(budget, LXA_BUDGET_NAME_BYTES, bytes, NULL) != LXA_OK)
+        bytes > CSS_NAME_BYTES)
         return LXA2_LIMIT;
     if ((token->flags & LXA2_CSS_DECODE) && bytes) {
-        offset = sheet->decoded.length;
+        offset = sheet->decoded.count;
         if (bytes > UINT32_MAX - offset)
             return LXA2_LIMIT;
-        if (lxa_buffer_reserve(&sheet->decoded, offset + bytes) != LXA_OK)
+        if (!reserve(&sheet->decoded, offset + bytes))
             return LXA2_CANCELLED;
         size_t written;
         if (lxa2_css_decode(token->spelling, sheet->decoded.data + offset, bytes, &written) != LXA2_OK ||
             written != bytes)
             return LXA2_STATE;
-        sheet->decoded.length += bytes;
+        sheet->decoded.count += bytes;
     }
     /* Raw extents fit the checked sheet limit; decoded extents fit the checked arena. */
     SheetToken entry = {token->begin, length, offset, bytes, detail, token->kind, token->flags};
-    return lxa_vector_push(&sheet->entries, &entry) == LXA_OK ? LXA2_OK : LXA2_CANCELLED;
+    return push(&sheet->entries, &entry) ? LXA2_OK : LXA2_CANCELLED;
 }
 
-static lxa_status_t sheet_token(SheetTokens* sheet, size_t index, SheetToken* token, lxa_span_t* text) {
-    void* slot;
-    if (lxa_vector_at(&sheet->entries, index, &slot) != LXA_OK)
-        return LXA_ERROR_ARGUMENT;
+static gboolean sheet_token(SheetTokens* sheet, size_t index, SheetToken* token, lxa2_span* text) {
+    const void* slot = entry_at(&sheet->entries, index);
+    if (!slot)
+        return FALSE;
     *token = *(const SheetToken*)slot;
     const uint8_t* base = token->flags & LXA2_CSS_DECODE ? sheet->decoded.data : sheet->source.data;
-    *text = (lxa_span_t){token->bytes ? base + token->value : NULL, token->bytes};
-    return LXA_OK;
+    *text = (lxa2_span){token->bytes ? base + token->value : NULL, token->bytes};
+    return TRUE;
 }
 
 /* Only block openers need an index entry. During construction close links
@@ -112,7 +173,7 @@ typedef struct {
 } Block;
 
 typedef struct {
-    lxa_vector_t entries;
+    Scratch entries;
     size_t end;
 } Blocks;
 
@@ -136,32 +197,31 @@ static lxa2_css_kind closer(lxa2_css_kind kind) {
 }
 
 static gboolean index_blocks(ParseSession* session, SheetTokens* tokens, Blocks* blocks) {
-    size_t count = lxa_vector_length(&tokens->entries), depth = 0;
+    size_t count = tokens->entries.count, depth = 0;
     uint32_t top = 0;
-    if (!count || count > UINT32_MAX || lxa_budget_charge(&session->budget, LXA_BUDGET_WORK, count, NULL) != LXA_OK)
+    if (!count || count > UINT32_MAX || !take(&session->work_left, count))
         return FALSE;
     blocks->end = count - 1;
     for (size_t i = 0; i < count; i++) {
         SheetToken t;
-        lxa_span_t text;
-        if (sheet_token(tokens, i, &t, &text) != LXA_OK || (t.kind == LXA2_CSS_EOF) != (i == blocks->end))
+        lxa2_span text;
+        if (!sheet_token(tokens, i, &t, &text) || (t.kind == LXA2_CSS_EOF) != (i == blocks->end))
             return FALSE;
         lxa2_css_kind expected = closer(t.kind);
         if (expected != LXA2_CSS_EOF) {
             Block entry = {(uint32_t)i, top, expected};
             /* No nested parse runs while this sheet's index is being built. */
-            if (lxa_budget_check(&session->budget, LXA_BUDGET_CSS_NESTING, ++depth, NULL) != LXA_OK ||
-                lxa_vector_push(&blocks->entries, &entry) != LXA_OK)
+            if (++depth > CSS_BLOCK_DEPTH || !push(&blocks->entries, &entry))
                 return FALSE;
-            top = (uint32_t)lxa_vector_length(&blocks->entries);
+            top = (uint32_t)blocks->entries.count;
         }
         else if (t.kind == LXA2_CSS_EOF || t.kind == LXA2_CSS_RIGHT_BRACE || t.kind == LXA2_CSS_RIGHT_PAREN ||
                  t.kind == LXA2_CSS_RIGHT_SQUARE) {
-            if (t.kind == LXA2_CSS_EOF && lxa_budget_charge(&session->budget, LXA_BUDGET_WORK, depth, NULL) != LXA_OK)
+            if (t.kind == LXA2_CSS_EOF && !take(&session->work_left, depth))
                 return FALSE;
             while (top) {
                 void* slot;
-                if (lxa_vector_at(&blocks->entries, top - 1, &slot) != LXA_OK)
+                if (!(slot = entry_at(&blocks->entries, top - 1)))
                     return FALSE;
                 Block* b = slot;
                 if (t.kind != LXA2_CSS_EOF && t.kind != b->expected)
@@ -183,18 +243,17 @@ static gboolean component(ParseSession* session,
                           size_t limit,
                           lxa2_css_kind kind,
                           Component* part) {
-    if (at >= limit || limit > blocks->end || lxa_budget_charge(&session->budget, LXA_BUDGET_WORK, 1, NULL) != LXA_OK)
+    if (at >= limit || limit > blocks->end || !take(&session->work_left, 1))
         return FALSE;
     if (closer(kind) == LXA2_CSS_EOF) {
         *part = (Component){at + 1, FALSE};
         return TRUE;
     }
-    size_t lo = 0, hi = lxa_vector_length(&blocks->entries);
+    size_t lo = 0, hi = blocks->entries.count;
     while (lo < hi) {
         void* slot;
         size_t mid = lo + (hi - lo) / 2;
-        if (lxa_budget_charge(&session->budget, LXA_BUDGET_WORK, 1, NULL) != LXA_OK ||
-            lxa_vector_at(&blocks->entries, mid, &slot) != LXA_OK)
+        if (!take(&session->work_left, 1) || !(slot = entry_at(&blocks->entries, mid)))
             return FALSE;
         const Block* b = slot;
         if (b->open == at) {
@@ -224,9 +283,8 @@ static gboolean screen_media(ParseSession* session,
     *applies = at == after; /* No media qualifier. An empty list member is different. */
     while (at < after) {
         SheetToken token;
-        lxa_span_t text;
-        if (lxa_budget_charge(&session->budget, LXA_BUDGET_WORK, 1, NULL) != LXA_OK ||
-            sheet_token(tokens, at, &token, &text) != LXA_OK)
+        lxa2_span text;
+        if (!take(&session->work_left, 1) || !sheet_token(tokens, at, &token, &text))
             return FALSE;
         if (token.kind == LXA2_CSS_COMMA) {
             *applies |= state == MATCH;
@@ -241,7 +299,7 @@ static gboolean screen_media(ParseSession* session,
         at = part.after;
         if (state == INVALID)
             continue;
-        if (lxa_budget_charge(&session->budget, LXA_BUDGET_WORK, 1, NULL) != LXA_OK)
+        if (!take(&session->work_left, 1))
             return FALSE;
         if (token.kind == LXA2_CSS_SPACE)
             continue;
@@ -266,10 +324,9 @@ static gboolean nonspace(ParseSession* session,
                          size_t* at,
                          size_t after,
                          SheetToken* token,
-                         lxa_span_t* text) {
+                         lxa2_span* text) {
     for (; *at < after; (*at)++) {
-        if (lxa_budget_charge(&session->budget, LXA_BUDGET_WORK, 1, NULL) != LXA_OK ||
-            sheet_token(tokens, *at, token, text) != LXA_OK)
+        if (!take(&session->work_left, 1) || !sheet_token(tokens, *at, token, text))
             return FALSE;
         if (token->kind != LXA2_CSS_SPACE)
             break;
@@ -284,7 +341,7 @@ static gboolean import_sheet(ParseSession* session,
                              unsigned depth) {
     size_t at = rule->first, after = rule->end;
     SheetToken token;
-    lxa_span_t text, target;
+    lxa2_span text, target;
     gboolean applies;
     char *uri, *data, *mime = NULL;
     gsize size = 0;
@@ -318,7 +375,7 @@ static gboolean import_sheet(ParseSession* session,
     }
     else
         return TRUE;
-    if (!target.length)
+    if (!target.size)
         return TRUE;
     if (!nonspace(session, tokens, &at, after, &token, &text) ||
         !screen_media(session, tokens, blocks, at, after, &applies))
@@ -327,7 +384,7 @@ static gboolean import_sheet(ParseSession* session,
         return TRUE;
     if (depth >= RSVG_MAX_CSS_IMPORT_DEPTH)
         return FALSE;
-    uri = g_strndup((const char*)target.data, target.length);
+    uri = g_strndup((const char*)target.data, target.size);
     if (g_hash_table_lookup(session->imports, uri) != NULL) {
         g_free(uri); /* Cyclic @import has no effect. */
         return TRUE;
@@ -355,14 +412,13 @@ static gboolean selector_key(ParseSession* session,
                              size_t after,
                              char key[RSVG_MAX_CSS_SELECTOR_LENGTH + 1],
                              size_t* length) {
-    lxa_span_t parts[3] = {0}; /* tag, class, id */
+    lxa2_span parts[3] = {0}; /* tag, class, id */
     gboolean dot = FALSE, started = FALSE, trailing = FALSE, universal = FALSE;
     *length = 0;
     for (size_t at = first; at < after; at++) {
         SheetToken t;
-        lxa_span_t text;
-        if (lxa_budget_charge(&session->budget, LXA_BUDGET_WORK, 1, NULL) != LXA_OK ||
-            sheet_token(tokens, at, &t, &text) != LXA_OK)
+        lxa2_span text;
+        if (!take(&session->work_left, 1) || !sheet_token(tokens, at, &t, &text))
             return FALSE;
         if (t.kind == LXA2_CSS_SPACE) {
             if (dot)
@@ -372,11 +428,11 @@ static gboolean selector_key(ParseSession* session,
         }
         if (trailing || (dot && t.kind != LXA2_CSS_IDENT))
             return TRUE;
-        if (t.kind == LXA2_CSS_IDENT && (dot ? !parts[1].length : !started)) {
+        if (t.kind == LXA2_CSS_IDENT && (dot ? !parts[1].size : !started)) {
             parts[dot ? 1 : 0] = text;
             dot = FALSE;
         }
-        else if (t.kind == LXA2_CSS_HASH && (t.flags & LXA2_CSS_ID_HASH) && !parts[2].length) {
+        else if (t.kind == LXA2_CSS_HASH && (t.flags & LXA2_CSS_ID_HASH) && !parts[2].size) {
             parts[2] = text;
         }
         else if (t.kind == LXA2_CSS_DELIM && t.detail == '.') {
@@ -390,7 +446,7 @@ static gboolean selector_key(ParseSession* session,
         }
         started = TRUE;
     }
-    if (!started || dot || (universal && (parts[1].length || parts[2].length)))
+    if (!started || dot || (universal && (parts[1].size || parts[2].size)))
         return TRUE;
     if (universal) {
         memcpy(key, "*", 2);
@@ -400,9 +456,9 @@ static gboolean selector_key(ParseSession* session,
     /* Reject ambiguous cooked names before the size limit: invalid selectors
      * are ignored, whereas an otherwise usable overlong key fails the sheet. */
     for (size_t part = 0; part < 2; part++) {
-        if (lxa_budget_charge(&session->budget, LXA_BUDGET_WORK, parts[part].length, NULL) != LXA_OK)
+        if (!take(&session->work_left, parts[part].size))
             return FALSE;
-        for (size_t i = 0; i < parts[part].length; i++) {
+        for (size_t i = 0; i < parts[part].size; i++) {
             char c = parts[part].data[i];
             if (c == '#' || (!part && (c == '.' || c == '*')))
                 return TRUE;
@@ -410,17 +466,17 @@ static gboolean selector_key(ParseSession* session,
     }
     size_t used = 0;
     for (size_t part = 0; part < G_N_ELEMENTS(parts); part++) {
-        if (!parts[part].length)
+        if (!parts[part].size)
             continue;
         if (part) {
             if (used == RSVG_MAX_CSS_SELECTOR_LENGTH)
                 return FALSE;
             key[used++] = part == 1 ? '.' : '#';
         }
-        if (parts[part].length > RSVG_MAX_CSS_SELECTOR_LENGTH - used)
+        if (parts[part].size > RSVG_MAX_CSS_SELECTOR_LENGTH - used)
             return FALSE;
-        memcpy(key + used, parts[part].data, parts[part].length);
-        used += parts[part].length;
+        memcpy(key + used, parts[part].data, parts[part].size);
+        used += parts[part].size;
     }
     key[used] = 0;
     *length = used;
@@ -434,20 +490,19 @@ static gboolean split_selectors(ParseSession* session,
                                 SheetTokens* tokens,
                                 Blocks* blocks,
                                 const SheetRule* rule,
-                                lxa_vector_t* commas,
+                                Scratch* commas,
                                 size_t* count) {
     gboolean nonempty = FALSE;
     *count = 0;
     for (size_t at = rule->first; at < rule->end;) {
         SheetToken t;
-        lxa_span_t text;
-        if (lxa_budget_charge(&session->budget, LXA_BUDGET_WORK, 1, NULL) != LXA_OK ||
-            sheet_token(tokens, at, &t, &text) != LXA_OK)
+        lxa2_span text;
+        if (!take(&session->work_left, 1) || !sheet_token(tokens, at, &t, &text))
             return FALSE;
         if (t.kind == LXA2_CSS_COMMA) {
             if (!nonempty)
                 return TRUE;
-            if (lxa_vector_length(commas) >= RSVG_MAX_CSS_RULES || lxa_vector_push(commas, &at) != LXA_OK)
+            if (commas->count >= RSVG_MAX_CSS_RULES || !push(commas, &at))
                 return FALSE;
             nonempty = FALSE;
             at++;
@@ -461,7 +516,7 @@ static gboolean split_selectors(ParseSession* session,
         }
     }
     if (nonempty) {
-        *count = lxa_vector_length(commas) + 1;
+        *count = commas->count + 1;
         if (*count > RSVG_MAX_CSS_RULES)
             return FALSE;
     }
@@ -476,10 +531,10 @@ static gboolean read_rule(ParseSession* session,
                           Blocks* blocks,
                           RuleFrame* frame,
                           SheetToken token,
-                          lxa_span_t text,
+                          lxa2_span text,
                           SheetRule* rule) {
     gboolean at_rule = token.kind == LXA2_CSS_AT;
-    gboolean custom = token.kind == LXA2_CSS_IDENT && text.length >= 2 && text.data[0] == '-' && text.data[1] == '-';
+    gboolean custom = token.kind == LXA2_CSS_IDENT && text.size >= 2 && text.data[0] == '-' && text.data[1] == '-';
     gboolean declaration = FALSE;
     *rule = (SheetRule){.first = frame->at + at_rule, .end = frame->after};
     for (;;) {
@@ -502,8 +557,7 @@ static gboolean read_rule(ParseSession* session,
         rule->list |= token.kind == LXA2_CSS_COMMA;
         if (frame->at == frame->after)
             return TRUE;
-        if (lxa_budget_charge(&session->budget, LXA_BUDGET_WORK, 1, NULL) != LXA_OK ||
-            sheet_token(tokens, frame->at, &token, &text) != LXA_OK)
+        if (!take(&session->work_left, 1) || !sheet_token(tokens, frame->at, &token, &text))
             return FALSE;
         if (custom && token.kind != LXA2_CSS_SPACE) {
             declaration = token.kind == LXA2_CSS_COLON;
@@ -519,7 +573,7 @@ typedef struct {
 
 typedef struct {
     Declaration first;
-    lxa_vector_t rest;
+    Scratch rest;
     size_t count;
 } Declarations;
 
@@ -533,7 +587,7 @@ static gboolean declarations(ParseSession* session,
     gboolean no_more_blocks = FALSE;
     while (frame.at < frame.after) {
         SheetToken t;
-        lxa_span_t text;
+        lxa2_span text;
         if (!nonspace(session, tokens, &frame.at, frame.after, &t, &text))
             return FALSE;
         if (frame.at == frame.after)
@@ -549,7 +603,7 @@ static gboolean declarations(ParseSession* session,
             continue;
         }
         Declaration decl = {.name = frame.at};
-        gboolean custom = t.kind == LXA2_CSS_IDENT && text.length >= 2 && !memcmp(text.data, "--", 2);
+        gboolean custom = t.kind == LXA2_CSS_IDENT && text.size >= 2 && !memcmp(text.data, "--", 2);
         gboolean value = FALSE, bang = FALSE;
         size_t components = 0, before_bang = 0, brace_after = 0;
         if (t.kind == LXA2_CSS_IDENT) {
@@ -597,7 +651,7 @@ static gboolean declarations(ParseSession* session,
                 decl.after = before_bang;
             if (!list->count)
                 list->first = decl;
-            else if (lxa_vector_push(&list->rest, &decl) != LXA_OK)
+            else if (!push(&list->rest, &decl))
                 return FALSE;
             list->count++;
         }
@@ -629,7 +683,7 @@ typedef struct {
     char short_text[64];
     char* text;
     size_t length;
-    lxa_buffer_t overflow;
+    Scratch overflow;
 } PropertyText;
 
 static gboolean value_piece(PropertyText* value, const void* bytes, size_t length) {
@@ -637,7 +691,7 @@ static gboolean value_piece(PropertyText* value, const void* bytes, size_t lengt
         return FALSE;
     size_t end = value->length + length;
     if (end >= sizeof(value->short_text)) {
-        if (end >= value->overflow.capacity && lxa_buffer_reserve(&value->overflow, end + 1) != LXA_OK)
+        if (end >= value->overflow.capacity && !reserve(&value->overflow, end + 1))
             return FALSE;
         if (value->length < sizeof(value->short_text))
             memcpy(value->overflow.data, value->short_text, value->length);
@@ -651,7 +705,7 @@ static gboolean value_piece(PropertyText* value, const void* bytes, size_t lengt
 
 static gboolean property_text(ParseSession* session,
                               SheetTokens* tokens,
-                              lxa_span_t source,
+                              lxa2_span source,
                               const Declaration* decl,
                               PropertyText* value) {
     value->text = value->short_text;
@@ -659,15 +713,14 @@ static gboolean property_text(ParseSession* session,
     size_t end = 0;
     for (size_t i = decl->first; i < decl->after; i++) {
         SheetToken token;
-        lxa_span_t cooked;
-        if (lxa_budget_charge(&session->budget, LXA_BUDGET_WORK, 1, NULL) != LXA_OK ||
-            sheet_token(tokens, i, &token, &cooked) != LXA_OK || token.offset < end || token.offset > source.length ||
-            token.length > source.length - token.offset)
+        lxa2_span cooked;
+        if (!take(&session->work_left, 1) || !sheet_token(tokens, i, &token, &cooked) || token.offset < end ||
+            token.offset > source.size || token.length > source.size - token.offset)
             return FALSE;
         if (i != decl->first && end != token.offset && !value_piece(value, " ", 1))
             return FALSE; /* Don't join tokens separated by a discarded comment. */
         end = token.offset + token.length;
-        lxa_span_t raw = {source.data + token.offset, token.length};
+        lxa2_span raw = {source.data + token.offset, token.length};
         switch (token.kind) {
             case LXA2_CSS_HASH:
                 if (!value_piece(value, "#", 1))
@@ -677,41 +730,41 @@ static gboolean property_text(ParseSession* session,
                 break;
             case LXA2_CSS_FUNCTION:
                 if (keyword(cooked, "url"))
-                    cooked = (lxa_span_t){(const uint8_t*)"url", 3};
-                if (!value_piece(value, cooked.data, cooked.length))
+                    cooked = (lxa2_span){(const uint8_t*)"url", 3};
+                if (!value_piece(value, cooked.data, cooked.size))
                     return FALSE;
-                cooked = (lxa_span_t){(const uint8_t*)"(", 1};
+                cooked = (lxa2_span){(const uint8_t*)"(", 1};
                 break;
             case LXA2_CSS_DIMENSION: {
-                if (lxa_budget_charge(&session->budget, LXA_BUDGET_WORK, raw.length, NULL) != LXA_OK)
+                if (!take(&session->work_left, raw.size))
                     return FALSE;
                 size_t n = token.detail;
-                if (!n || n >= raw.length || !value_piece(value, raw.data, n))
+                if (!n || n >= raw.size || !value_piece(value, raw.data, n))
                     return FALSE;
                 break;
             }
             case LXA2_CSS_URL: {
-                if (lxa_budget_charge(&session->budget, LXA_BUDGET_WORK, cooked.length, NULL) != LXA_OK)
+                if (!take(&session->work_left, cooked.size))
                     return FALSE;
                 size_t j = 0;
-                while (j < cooked.length && cooked.data[j] > ' ' && !strchr("()'\"\\", cooked.data[j]))
+                while (j < cooked.size && cooked.data[j] > ' ' && !strchr("()'\"\\", cooked.data[j]))
                     j++;
-                if (!j || j != cooked.length) {
+                if (!j || j != cooked.size) {
                     cooked = raw;
                     break;
                 }
                 if (!value_piece(value, "url(", 4) || !value_piece(value, cooked.data, j))
                     return FALSE;
-                cooked = (lxa_span_t){(const uint8_t*)")", 1};
+                cooked = (lxa2_span){(const uint8_t*)")", 1};
                 break;
             }
             case LXA2_CSS_SPACE:
-                cooked = (lxa_span_t){(const uint8_t*)" ", 1};
+                cooked = (lxa2_span){(const uint8_t*)" ", 1};
                 break;
             default:
                 cooked = raw;
         }
-        if (!value_piece(value, cooked.data, cooked.length))
+        if (!value_piece(value, cooked.data, cooked.size))
             return FALSE;
     }
     value->text[value->length] = '\0';
@@ -722,95 +775,76 @@ static gboolean emit_rule(ParseSession* session,
                           SheetTokens* tokens,
                           Blocks* blocks,
                           const SheetRule* rule,
-                          lxa_span_t source,
-                          const lxa_allocator_t* allocator) {
-    Declarations list = {0};
-    lxa_vector_t commas;
+                          lxa2_span source) {
+    Declarations list = {.rest = {session, sizeof(Declaration)}};
+    Scratch commas = {session, sizeof(size_t)};
     size_t selector_count = rule->first < rule->end;
-    PropertyText value;
+    PropertyText value = {.overflow = {session, 1}};
     char key[RSVG_MAX_CSS_SELECTOR_LENGTH + 1];
     gboolean ok = FALSE;
     if (++session->rules > RSVG_MAX_CSS_RULES)
         return FALSE;
-    if (lxa_vector_init(&commas, allocator, sizeof(size_t)) != LXA_OK)
-        return FALSE;
-    if (lxa_vector_bind_budget(&commas, &session->budget) != LXA_OK ||
-        (rule->list && !split_selectors(session, tokens, blocks, rule, &commas, &selector_count)))
-        goto selectors_done;
+    if (rule->list && !split_selectors(session, tokens, blocks, rule, &commas, &selector_count))
+        goto done;
     if (!selector_count) {
         ok = TRUE;
-        goto selectors_done;
+        goto done;
     }
-    if (lxa_vector_init(&list.rest, allocator, sizeof(Declaration)) != LXA_OK)
-        goto selectors_done;
-    if (lxa_vector_bind_budget(&list.rest, &session->budget) != LXA_OK ||
-        lxa_buffer_init(&value.overflow, allocator) != LXA_OK)
-        goto declarations_done;
-    if (lxa_buffer_bind_budget(&value.overflow, &session->budget) != LXA_OK)
-        goto value_done;
     if (!declarations(session, tokens, blocks, (RuleFrame){rule->end + 1, rule->body_after}, &list))
-        goto value_done;
+        goto done;
     for (size_t d = 0; d < list.count; d++) {
         void* slot = &list.first;
-        if (d && lxa_vector_at(&list.rest, d - 1, &slot) != LXA_OK)
-            goto value_done;
+        if (d && !(slot = entry_at(&list.rest, d - 1)))
+            goto done;
         const Declaration* decl = slot;
         SheetToken token;
-        lxa_span_t name;
-        if (lxa_size_add(session->source_order, 1, &session->source_order) != LXA_OK)
-            goto value_done;
+        lxa2_span name;
+        if (!g_size_checked_add(&session->source_order, session->source_order, 1))
+            goto done;
         if (session->document_order)
             *session->document_order = session->source_order;
-        if (sheet_token(tokens, decl->name, &token, &name) != LXA_OK || name.length == 0 ||
-            name.length > RSVG_MAX_CSS_SIZE || !property_text(session, tokens, source, decl, &value))
-            goto value_done;
+        if (!sheet_token(tokens, decl->name, &token, &name) || name.size == 0 || name.size > RSVG_MAX_CSS_SIZE ||
+            !property_text(session, tokens, source, decl, &value))
+            goto done;
         size_t first = rule->first;
         for (size_t s = 0; s < selector_count; s++) {
             size_t key_length, after = rule->end;
             if (s + 1 < selector_count) {
                 void* position;
-                if (lxa_vector_at(&commas, s, &position) != LXA_OK)
-                    goto value_done;
+                if (!(position = entry_at(&commas, s)))
+                    goto done;
                 after = *(const size_t*)position;
             }
             if (!selector_key(session, tokens, first, after, key, &key_length))
-                goto value_done;
+                goto done;
             first = after + 1;
             if (!key_length)
                 continue;
             /* Estimate retained hash/strings overhead before publishing. */
             size_t charge, next_retained;
             size_t current = session->document_sheet ? session->engine->doc_retained : session->new_user_retained;
-            if (lxa_size_add(key_length, name.length, &charge) != LXA_OK ||
-                lxa_size_add(charge, value.length, &charge) != LXA_OK || lxa_size_add(charge, 512, &charge) != LXA_OK ||
-                lxa_size_add(current, charge, &next_retained) != LXA_OK ||
-                lxa_budget_charge(&session->budget, LXA_BUDGET_MEMORY, charge, NULL) != LXA_OK)
-                goto value_done;
+            if (!g_size_checked_add(&charge, key_length, name.size) ||
+                !g_size_checked_add(&charge, charge, value.length) || !g_size_checked_add(&charge, charge, 512) ||
+                !g_size_checked_add(&next_retained, current, charge) || !take(&session->memory_left, charge))
+                goto done;
             if (session->document_sheet)
                 session->engine->doc_retained = next_retained;
             else
                 session->new_user_retained = next_retained;
-            char* property = g_strndup((const char*)name.data, name.length);
+            char* property = g_strndup((const char*)name.data, name.size);
             rsvg_css_define_style(session->props, key, property, value.text, decl->important, session->source_order);
             g_free(property);
         }
     }
     ok = TRUE;
-value_done:
-    lxa_buffer_destroy(&value.overflow);
-declarations_done:
-    lxa_vector_destroy(&list.rest);
-selectors_done:
-    lxa_vector_destroy(&commas);
+done:
+    drop(&value.overflow);
+    drop(&list.rest);
+    drop(&commas);
     return ok;
 }
 
-static gboolean walk(ParseSession* session,
-                     SheetTokens* tokens,
-                     Blocks* blocks,
-                     lxa_span_t source,
-                     unsigned depth,
-                     const lxa_allocator_t* allocator) {
+static gboolean walk(ParseSession* session, SheetTokens* tokens, Blocks* blocks, lxa2_span source, unsigned depth) {
     RuleFrame frames[RSVG_MAX_CSS_MEDIA_DEPTH] = {{0, blocks->end}};
     size_t level = 1;
     gboolean past_imports = FALSE;
@@ -818,14 +852,13 @@ static gboolean walk(ParseSession* session,
         RuleFrame* frame = &frames[level - 1];
         SheetRule rule;
         SheetToken token;
-        lxa_span_t text;
+        lxa2_span text;
         gboolean applies;
         if (frame->at >= frame->after) {
             level--;
             continue;
         }
-        if (lxa_budget_charge(&session->budget, LXA_BUDGET_WORK, 1, NULL) != LXA_OK ||
-            sheet_token(tokens, frame->at, &token, &text) != LXA_OK)
+        if (!take(&session->work_left, 1) || !sheet_token(tokens, frame->at, &token, &text))
             return FALSE;
         if (token.kind == LXA2_CSS_SPACE || token.kind == LXA2_CSS_CDO || token.kind == LXA2_CSS_CDC) {
             frame->at++;
@@ -853,7 +886,7 @@ static gboolean walk(ParseSession* session,
         }
         else if (rule.body_after) {
             past_imports = TRUE;
-            if (!emit_rule(session, tokens, blocks, &rule, source, allocator))
+            if (!emit_rule(session, tokens, blocks, &rule, source))
                 return FALSE;
         }
     }
@@ -861,29 +894,20 @@ static gboolean walk(ParseSession* session,
 }
 
 static gboolean parse_sheet(ParseSession* session, const char* source, size_t length, unsigned depth) {
-    lxa_allocator_t allocator = session->engine->allocator;
-    Blocks blocks;
-    lxa_span_t bytes = {(const uint8_t*)source, length};
-    SheetTokens sheet = {.source = bytes};
-    gboolean ok = FALSE;
+    Blocks blocks = {.entries = {session, sizeof(Block)}};
+    lxa2_span bytes = {(const uint8_t*)source, length};
+    SheetTokens sheet = {.source = bytes, .entries = {session, sizeof(SheetToken)}, .decoded = {session, 1}};
     if (length > RSVG_MAX_CSS_SIZE || length > G_MAXSSIZE ||
-        (length && (source == NULL || !g_utf8_validate(source, length, NULL))) ||
-        lxa_budget_accept_input(&session->budget, length, NULL) != LXA_OK ||
-        lxa_budget_charge(&session->budget, LXA_BUDGET_WORK, length, NULL) != LXA_OK)
+        (length && (source == NULL || !g_utf8_validate(source, length, NULL))) || !take(&session->input_left, length))
         return FALSE;
-    if (lxa_vector_init(&sheet.entries, &allocator, sizeof(SheetToken)) != LXA_OK ||
-        lxa_buffer_init(&sheet.decoded, &allocator) != LXA_OK ||
-        lxa_vector_init(&blocks.entries, &allocator, sizeof(Block)) != LXA_OK)
-        return FALSE; /* Initialization does not allocate. */
-    if (lxa_vector_bind_budget(&sheet.entries, &session->budget) == LXA_OK &&
-        lxa_buffer_bind_budget(&sheet.decoded, &session->budget) == LXA_OK &&
-        lxa_vector_bind_budget(&blocks.entries, &session->budget) == LXA_OK &&
-        lxa2_css_scan((lxa2_span){bytes.data, length}, RSVG_MAX_CSS_SIZE, collect_token, &sheet) == LXA2_OK &&
-        index_blocks(session, &sheet, &blocks))
-        ok = walk(session, &sheet, &blocks, bytes, depth, &allocator);
-    lxa_vector_destroy(&blocks.entries);
-    lxa_vector_destroy(&sheet.entries);
-    lxa_buffer_destroy(&sheet.decoded);
+    /* At most 16 MiB aggregate: 1M initial credit + 128 per byte fits 32 bits.
+     * One unit per input byte pays for validation/scanning, including comments. */
+    session->work_left += 127 * length;
+    gboolean ok = lxa2_css_scan(bytes, RSVG_MAX_CSS_SIZE, collect_token, &sheet) == LXA2_OK &&
+                  index_blocks(session, &sheet, &blocks) && walk(session, &sheet, &blocks, bytes, depth);
+    drop(&blocks.entries);
+    drop(&sheet.entries);
+    drop(&sheet.decoded);
     return ok;
 }
 
@@ -892,8 +916,10 @@ gboolean rsvg_css_engine_parse_into_props(RsvgCssEngine* engine,
                                           const char* data,
                                           size_t length,
                                           gboolean emit_warnings) {
-    ParseSession session = {0};
-    lxa_limits_t limits = lxa_limits_default();
+    ParseSession session = {.input_left = RSVG_MAX_CSS_AGGREGATE,
+                            .memory_left = CSS_MEMORY_LIMIT,
+                            .work_left = 1000000,
+                            .tokens_left = 2000000};
     gboolean ok;
     size_t carried;
     if (!length) {
@@ -906,11 +932,8 @@ gboolean rsvg_css_engine_parse_into_props(RsvgCssEngine* engine,
             g_warning("CSS buffer too large (%lu bytes), ignoring", (unsigned long)length);
         return FALSE;
     }
-    limits.max_input_bytes = RSVG_MAX_CSS_AGGREGATE;
-    limits.max_memory_bytes = 64u * 1024u * 1024u;
-    if (lxa_budget_init(&session.budget, &limits) != LXA_OK ||
-        lxa_size_add(engine->doc_retained, engine->user_retained, &carried) != LXA_OK ||
-        lxa_budget_charge(&session.budget, LXA_BUDGET_MEMORY, carried, NULL) != LXA_OK)
+    if (!g_size_checked_add(&carried, engine->doc_retained, engine->user_retained) ||
+        !take(&session.memory_left, carried))
         return FALSE;
     session.engine = engine;
     session.document_sheet = props == engine->doc_css_props;

@@ -9,10 +9,17 @@
 
 #include <glib.h>
 #include <glib-object.h>
-#include <liblexa/base.h>
 #include "rsvg-private.h"
 
 G_BEGIN_DECLS
+
+/* Private scratch allocator. Preserve the engine layout reachable through SVG types. */
+typedef struct {
+    void* context;
+    void* (*allocate)(void*, size_t);
+    void* (*resize)(void*, void*, size_t);
+    void (*release)(void*, void*);
+} RsvgCssAllocator;
 
 struct _RsvgCssEngine {
     RsvgHandle* ctx;
@@ -21,7 +28,7 @@ struct _RsvgCssEngine {
     /* Conservative retained-style charges across document style elements.
        A replacement sheet is charged while the old user sheet is still live. */
     size_t doc_retained, user_retained;
-    lxa_allocator_t allocator; /* fixed before the first parser allocation */
+    RsvgCssAllocator allocator; /* fixed before the first parser allocation */
 };
 
 #define RSVG_MAX_CSS_SIZE (1024 * 1024) /* 1MB */
@@ -71,7 +78,7 @@ size_t* rsvg_css_engine_document_order(RsvgCssEngine* engine);
 /* Internal constructor for deterministic allocator-failure qualification.
    The borrowed allocator context outlives the returned engine. */
 G_GNUC_INTERNAL
-RsvgCssEngine* rsvg_css_engine_new_with_allocator(RsvgHandle* ctx, const lxa_allocator_t* allocator);
+RsvgCssEngine* rsvg_css_engine_new_with_allocator(RsvgHandle* ctx, const RsvgCssAllocator* allocator);
 
 G_END_DECLS
 
