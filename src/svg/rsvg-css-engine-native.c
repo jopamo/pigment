@@ -83,6 +83,86 @@ static gboolean import_sheet(ParseSession* session,
     return ok;
 }
 
+/* Pigment stores one optional tag, class and id in that order, regardless
+ * of CSS spelling order. A skipped selector has length zero; a resource
+ * failure rejects the sheet. All token spans stay borrowed until the copy. */
+static gboolean selector_key(ParseSession* session,
+                             lxa_css_tokens_t* tokens,
+                             lxa_css_selector_range_t range,
+                             char key[RSVG_MAX_CSS_SELECTOR_LENGTH + 1],
+                             size_t* length) {
+    lxa_span_t parts[3] = {0}; /* tag, class, id */
+    gboolean dot = FALSE, started = FALSE, trailing = FALSE, universal = FALSE;
+    *length = 0;
+    for (size_t at = range.first; at < range.after; at++) {
+        lxa_css_token_t t;
+        lxa_span_t text;
+        if (lxa_budget_charge(&session->budget, LXA_BUDGET_WORK, 1, NULL) != LXA_OK ||
+            lxa_css_tokens_get(tokens, at, &t, &text) != LXA_OK)
+            return FALSE;
+        if (t.kind == LXA_CSS_WHITESPACE) {
+            if (dot)
+                return TRUE;
+            trailing = started;
+            continue;
+        }
+        if (trailing || (dot && t.kind != LXA_CSS_IDENT))
+            return TRUE;
+        if (t.kind == LXA_CSS_IDENT && (dot ? !parts[1].length : !started)) {
+            parts[dot ? 1 : 0] = text;
+            dot = FALSE;
+        }
+        else if (t.kind == LXA_CSS_HASH && (t.flags & LXA_CSS_ID_HASH) && !parts[2].length) {
+            parts[2] = text;
+        }
+        else if (t.kind == LXA_CSS_DELIM && t.codepoint == '.') {
+            dot = TRUE;
+        }
+        else if (t.kind == LXA_CSS_DELIM && t.codepoint == '*' && !started) {
+            universal = TRUE;
+        }
+        else {
+            return TRUE;
+        }
+        started = TRUE;
+    }
+    if (!started || dot || (universal && (parts[1].length || parts[2].length)))
+        return TRUE;
+    if (universal) {
+        memcpy(key, "*", 2);
+        *length = 1;
+        return TRUE;
+    }
+    /* Reject ambiguous cooked names before the size limit: invalid selectors
+     * are ignored, whereas an otherwise usable overlong key fails the sheet. */
+    for (size_t part = 0; part < 2; part++) {
+        if (lxa_budget_charge(&session->budget, LXA_BUDGET_WORK, parts[part].length, NULL) != LXA_OK)
+            return FALSE;
+        for (size_t i = 0; i < parts[part].length; i++) {
+            char c = parts[part].data[i];
+            if (c == '#' || (!part && (c == '.' || c == '*')))
+                return TRUE;
+        }
+    }
+    size_t used = 0;
+    for (size_t part = 0; part < G_N_ELEMENTS(parts); part++) {
+        if (!parts[part].length)
+            continue;
+        if (part) {
+            if (used == RSVG_MAX_CSS_SELECTOR_LENGTH)
+                return FALSE;
+            key[used++] = part == 1 ? '.' : '#';
+        }
+        if (parts[part].length > RSVG_MAX_CSS_SELECTOR_LENGTH - used)
+            return FALSE;
+        memcpy(key + used, parts[part].data, parts[part].length);
+        used += parts[part].length;
+    }
+    key[used] = 0;
+    *length = used;
+    return TRUE;
+}
+
 static gboolean emit_rule(ParseSession* session,
                           lxa_css_tokens_t* tokens,
                           lxa_css_blocks_t* blocks,
@@ -91,7 +171,8 @@ static gboolean emit_rule(ParseSession* session,
                           const lxa_allocator_t* allocator) {
     lxa_css_declarations_t* declarations = NULL;
     lxa_css_selector_list_t* selectors = NULL;
-    lxa_buffer_t key, value;
+    lxa_buffer_t value;
+    char key[RSVG_MAX_CSS_SELECTOR_LENGTH + 1];
     gboolean ok = FALSE;
     if (++session->rules > RSVG_MAX_CSS_RULES)
         return FALSE;
@@ -99,12 +180,8 @@ static gboolean emit_rule(ParseSession* session,
         return FALSE;
     if (lxa_css_selector_list_create(allocator, blocks, &selectors) != LXA_OK)
         goto declarations_done;
-    if (lxa_buffer_init(&key, allocator) != LXA_OK)
-        goto selectors_done;
-    if (lxa_buffer_bind_budget(&key, lxa_css_blocks_budget(blocks)) != LXA_OK)
-        goto key_done;
     if (lxa_buffer_init(&value, allocator) != LXA_OK)
-        goto key_done;
+        goto selectors_done;
     if (lxa_buffer_bind_budget(&value, lxa_css_blocks_budget(blocks)) != LXA_OK)
         goto value_done;
     if (lxa_css_selector_list_build(selectors, tokens, blocks, rule->prelude_first, rule->prelude_after,
@@ -134,17 +211,16 @@ static gboolean emit_rule(ParseSession* session,
             goto value_done;
         for (size_t s = 0; s < lxa_css_selector_list_length(selectors); s++) {
             lxa_css_selector_range_t range;
-            lxa_css_syntax_t syntax;
+            size_t key_length;
             if (lxa_css_selector_list_get(selectors, s, &range) != LXA_OK ||
-                lxa_css_selector_key(tokens, blocks, range.first, range.after, RSVG_MAX_CSS_SELECTOR_LENGTH, &key,
-                                     &syntax) != LXA_OK)
+                !selector_key(session, tokens, range, key, &key_length))
                 goto value_done;
-            if (syntax != LXA_CSS_SYNTAX_SUPPORTED)
+            if (!key_length)
                 continue;
             /* Estimate retained hash/strings overhead before publishing. */
             size_t charge, next_retained;
             size_t current = session->document_sheet ? session->engine->doc_retained : session->new_user_retained;
-            if (lxa_size_add(key.length, name.length, &charge) != LXA_OK ||
+            if (lxa_size_add(key_length, name.length, &charge) != LXA_OK ||
                 lxa_size_add(charge, value.length, &charge) != LXA_OK || lxa_size_add(charge, 512, &charge) != LXA_OK ||
                 lxa_size_add(current, charge, &next_retained) != LXA_OK ||
                 lxa_budget_charge(&session->budget, LXA_BUDGET_MEMORY, charge, NULL) != LXA_OK)
@@ -154,16 +230,14 @@ static gboolean emit_rule(ParseSession* session,
             else
                 session->new_user_retained = next_retained;
             char* property = g_strndup((const char*)name.data, name.length);
-            rsvg_css_define_style(session->props, (const char*)key.data, property, (const char*)value.data,
-                                  decl.important, session->source_order);
+            rsvg_css_define_style(session->props, key, property, (const char*)value.data, decl.important,
+                                  session->source_order);
             g_free(property);
         }
     }
     ok = TRUE;
 value_done:
     lxa_buffer_destroy(&value);
-key_done:
-    lxa_buffer_destroy(&key);
 selectors_done:
     lxa_css_selector_list_destroy(selectors);
 declarations_done:
