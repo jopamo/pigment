@@ -40,13 +40,6 @@ static gboolean keyword(lxa_span_t text, const char* word) {
     return TRUE;
 }
 
-static gboolean at_name(lxa_css_tokens_t* tokens, size_t index, const char* word) {
-    lxa_css_token_t token;
-    lxa_span_t text;
-    return lxa_css_tokens_get(tokens, index, &token, &text) == LXA_OK && token.kind == LXA_CSS_AT_KEYWORD &&
-           keyword(text, word);
-}
-
 /* Match [only|not] type per top-level group. Unsupported terms invalidate
  * that group, not its neighbours. Visit the whole range even after a match
  * so a resource failure in a later group still rejects the stylesheet. */
@@ -97,32 +90,79 @@ static gboolean screen_media(ParseSession* session,
     return TRUE;
 }
 
+/* Leave at on the next non-whitespace token, or exactly at the limit. */
+static gboolean import_token(ParseSession* session,
+                             lxa_css_tokens_t* tokens,
+                             size_t* at,
+                             size_t after,
+                             lxa_css_token_t* token,
+                             lxa_span_t* text) {
+    for (; *at < after; (*at)++) {
+        if (lxa_budget_charge(&session->budget, LXA_BUDGET_WORK, 1, NULL) != LXA_OK ||
+            lxa_css_tokens_get(tokens, *at, token, text) != LXA_OK)
+            return FALSE;
+        if (token->kind != LXA_CSS_WHITESPACE)
+            break;
+    }
+    return TRUE;
+}
+
 static gboolean import_sheet(ParseSession* session,
                              lxa_css_tokens_t* tokens,
                              lxa_css_blocks_t* blocks,
                              const lxa_css_rule_t* rule,
                              unsigned depth) {
-    lxa_css_import_t event;
+    size_t at = rule->prelude_first, after = rule->prelude_after;
+    lxa_css_token_t token;
+    lxa_span_t text, target;
     gboolean applies;
     char *uri, *data, *mime = NULL;
     gsize size = 0;
     gboolean ok;
-    if (lxa_css_import_parse(tokens, blocks, rule, &event) != LXA_OK)
+    if (!import_token(session, tokens, &at, after, &token, &text))
         return FALSE;
-    if (event.syntax != LXA_CSS_SYNTAX_SUPPORTED)
+    if (at == after)
         return TRUE;
-    if (!screen_media(session, tokens, blocks, event.media_first, event.media_after, &applies))
+    if (token.kind == LXA_CSS_STRING || token.kind == LXA_CSS_URL) {
+        target = text;
+        at++;
+    }
+    else if (token.kind == LXA_CSS_FUNCTION && keyword(text, "url")) {
+        lxa_css_component_range_t part;
+        if (lxa_css_blocks_next(blocks, at, &part) != LXA_OK || part.after <= at || part.after > after)
+            return FALSE;
+        if (!part.closed)
+            return TRUE;
+        at++;
+        if (!import_token(session, tokens, &at, part.after - 1, &token, &text))
+            return FALSE;
+        if (at >= part.after - 1 || token.kind != LXA_CSS_STRING)
+            return TRUE;
+        target = text;
+        at++;
+        if (!import_token(session, tokens, &at, part.after - 1, &token, &text))
+            return FALSE;
+        if (at != part.after - 1)
+            return TRUE;
+        at = part.after;
+    }
+    else
+        return TRUE;
+    if (!target.length)
+        return TRUE;
+    if (!import_token(session, tokens, &at, after, &token, &text) ||
+        !screen_media(session, tokens, blocks, at, after, &applies))
         return FALSE;
     if (!applies)
         return TRUE;
     if (depth >= RSVG_MAX_CSS_IMPORT_DEPTH)
         return FALSE;
-    uri = g_strndup((const char*)event.uri.data, event.uri.length);
+    uri = g_strndup((const char*)target.data, target.length);
     if (g_hash_table_lookup(session->imports, uri) != NULL) {
         g_free(uri); /* Cyclic @import has no effect. */
         return TRUE;
     }
-    g_hash_table_insert(session->imports, g_strdup(uri), GINT_TO_POINTER(1));
+    g_hash_table_insert(session->imports, uri, GINT_TO_POINTER(1));
     data = _rsvg_handle_acquire_data(session->engine->ctx, uri, &mime, &size, NULL);
     if (data == NULL || mime == NULL || strcmp(mime, "text/css") != 0) {
         ok = TRUE; /* Resource policy and MIME checks stay in librsvg. */
@@ -133,7 +173,6 @@ static gboolean import_sheet(ParseSession* session,
     g_hash_table_remove(session->imports, uri);
     g_free(data);
     g_free(mime);
-    g_free(uri);
     return ok;
 }
 
@@ -382,11 +421,11 @@ static gboolean walk(ParseSession* session,
         if (!rule.valid)
             continue;
         if (rule.kind == LXA_CSS_RULE_AT) {
-            if (level == 1 && !past_imports && !rule.has_block && at_name(tokens, rule.name, "import")) {
+            if (level == 1 && !past_imports && !rule.has_block && keyword(text, "import")) {
                 if (!import_sheet(session, tokens, blocks, &rule, depth))
                     return FALSE;
             }
-            else if (rule.has_block && at_name(tokens, rule.name, "media")) {
+            else if (rule.has_block && keyword(text, "media")) {
                 past_imports = TRUE;
                 if (!screen_media(session, tokens, blocks, rule.prelude_first, rule.prelude_after, &applies))
                     return FALSE;
