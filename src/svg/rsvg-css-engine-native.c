@@ -46,12 +46,119 @@ static gboolean keyword(lxa_span_t text, const char* word) {
     return TRUE;
 }
 
+/* Only block openers need an index entry. During construction close links
+ * to the previous opener (one-based); once popped, it holds the closing
+ * token offset, or the EOF offset for an unfinished component. */
+typedef struct {
+    uint32_t open, close;
+    lxa_css_token_kind_t expected;
+} Block;
+
+typedef struct {
+    lxa_vector_t entries;
+    size_t end;
+} Blocks;
+
+typedef struct {
+    size_t after;
+    gboolean closed;
+} Component;
+
+static lxa_css_token_kind_t closer(lxa_css_token_kind_t kind) {
+    switch (kind) {
+        case LXA_CSS_LEFT_BRACE:
+            return LXA_CSS_RIGHT_BRACE;
+        case LXA_CSS_LEFT_SQUARE:
+            return LXA_CSS_RIGHT_SQUARE;
+        case LXA_CSS_FUNCTION:
+        case LXA_CSS_LEFT_PAREN:
+            return LXA_CSS_RIGHT_PAREN;
+        default:
+            return LXA_CSS_EOF;
+    }
+}
+
+static gboolean index_blocks(ParseSession* session, lxa_css_tokens_t* tokens, Blocks* blocks) {
+    size_t count = lxa_css_tokens_length(tokens), depth = 0;
+    uint32_t top = 0;
+    if (!count || count > UINT32_MAX || lxa_budget_charge(&session->budget, LXA_BUDGET_WORK, count, NULL) != LXA_OK)
+        return FALSE;
+    blocks->end = count - 1;
+    for (size_t i = 0; i < count; i++) {
+        lxa_css_token_t t;
+        lxa_span_t text;
+        if (lxa_css_tokens_get(tokens, i, &t, &text) != LXA_OK || (t.kind == LXA_CSS_EOF) != (i == blocks->end))
+            return FALSE;
+        lxa_css_token_kind_t expected = closer(t.kind);
+        if (expected != LXA_CSS_EOF) {
+            Block entry = {(uint32_t)i, top, expected};
+            /* No nested parse runs while this sheet's index is being built. */
+            if (lxa_budget_check(&session->budget, LXA_BUDGET_CSS_NESTING, ++depth, NULL) != LXA_OK ||
+                lxa_vector_push(&blocks->entries, &entry) != LXA_OK)
+                return FALSE;
+            top = (uint32_t)lxa_vector_length(&blocks->entries);
+        }
+        else if (t.kind == LXA_CSS_EOF || t.kind == LXA_CSS_RIGHT_BRACE || t.kind == LXA_CSS_RIGHT_PAREN ||
+                 t.kind == LXA_CSS_RIGHT_SQUARE) {
+            if (t.kind == LXA_CSS_EOF && lxa_budget_charge(&session->budget, LXA_BUDGET_WORK, depth, NULL) != LXA_OK)
+                return FALSE;
+            while (top) {
+                void* slot;
+                if (lxa_vector_at(&blocks->entries, top - 1, &slot) != LXA_OK)
+                    return FALSE;
+                Block* b = slot;
+                if (t.kind != LXA_CSS_EOF && t.kind != b->expected)
+                    break;
+                top = b->close;
+                b->close = (uint32_t)i;
+                depth--;
+                if (t.kind != LXA_CSS_EOF)
+                    break;
+            }
+        }
+    }
+    return TRUE;
+}
+
+static gboolean component(ParseSession* session,
+                          Blocks* blocks,
+                          size_t at,
+                          size_t limit,
+                          lxa_css_token_kind_t kind,
+                          Component* part) {
+    if (at >= limit || limit > blocks->end || lxa_budget_charge(&session->budget, LXA_BUDGET_WORK, 1, NULL) != LXA_OK)
+        return FALSE;
+    if (closer(kind) == LXA_CSS_EOF) {
+        *part = (Component){at + 1, FALSE};
+        return TRUE;
+    }
+    size_t lo = 0, hi = lxa_vector_length(&blocks->entries);
+    while (lo < hi) {
+        void* slot;
+        size_t mid = lo + (hi - lo) / 2;
+        if (lxa_budget_charge(&session->budget, LXA_BUDGET_WORK, 1, NULL) != LXA_OK ||
+            lxa_vector_at(&blocks->entries, mid, &slot) != LXA_OK)
+            return FALSE;
+        const Block* b = slot;
+        if (b->open == at) {
+            part->closed = b->close < blocks->end;
+            part->after = (size_t)b->close + part->closed;
+            return b->close > at && part->after <= limit;
+        }
+        if (b->open < at)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return FALSE;
+}
+
 /* Match [only|not] type per top-level group. Unsupported terms invalidate
  * that group, not its neighbours. Visit the whole range even after a match
  * so a resource failure in a later group still rejects the stylesheet. */
 static gboolean screen_media(ParseSession* session,
                              lxa_css_tokens_t* tokens,
-                             lxa_css_blocks_t* blocks,
+                             Blocks* blocks,
                              size_t at,
                              size_t after,
                              gboolean* applies) {
@@ -71,8 +178,8 @@ static gboolean screen_media(ParseSession* session,
             at++;
             continue;
         }
-        lxa_css_component_range_t part;
-        if (lxa_css_blocks_next(blocks, at, &part) != LXA_OK || part.after <= at || part.after > after)
+        Component part;
+        if (!component(session, blocks, at, after, token.kind, &part))
             return FALSE;
         at = part.after;
         if (state == INVALID)
@@ -115,7 +222,7 @@ static gboolean nonspace(ParseSession* session,
 
 static gboolean import_sheet(ParseSession* session,
                              lxa_css_tokens_t* tokens,
-                             lxa_css_blocks_t* blocks,
+                             Blocks* blocks,
                              const SheetRule* rule,
                              unsigned depth) {
     size_t at = rule->first, after = rule->end;
@@ -134,8 +241,8 @@ static gboolean import_sheet(ParseSession* session,
         at++;
     }
     else if (token.kind == LXA_CSS_FUNCTION && keyword(text, "url")) {
-        lxa_css_component_range_t part;
-        if (lxa_css_blocks_next(blocks, at, &part) != LXA_OK || part.after <= at || part.after > after)
+        Component part;
+        if (!component(session, blocks, at, after, token.kind, &part))
             return FALSE;
         if (!part.closed)
             return TRUE;
@@ -268,7 +375,7 @@ static gboolean selector_key(ParseSession* session,
  * including selectors before it; validate before publishing declarations. */
 static gboolean split_selectors(ParseSession* session,
                                 lxa_css_tokens_t* tokens,
-                                lxa_css_blocks_t* blocks,
+                                Blocks* blocks,
                                 const SheetRule* rule,
                                 lxa_vector_t* commas,
                                 size_t* count) {
@@ -289,9 +396,8 @@ static gboolean split_selectors(ParseSession* session,
             at++;
         }
         else {
-            lxa_css_component_range_t part;
-            if (lxa_css_blocks_next(blocks, at, &part) != LXA_OK || part.after <= at ||
-                part.after > rule->end)
+            Component part;
+            if (!component(session, blocks, at, rule->end, t.kind, &part))
                 return FALSE;
             nonempty |= t.kind != LXA_CSS_WHITESPACE;
             at = part.after;
@@ -310,7 +416,7 @@ static gboolean split_selectors(ParseSession* session,
  * end the import prefix. Do not allocate selector offsets for opaque rules. */
 static gboolean read_rule(ParseSession* session,
                           lxa_css_tokens_t* tokens,
-                          lxa_css_blocks_t* blocks,
+                          Blocks* blocks,
                           RuleFrame* frame,
                           lxa_css_token_t token,
                           lxa_span_t text,
@@ -326,8 +432,8 @@ static gboolean read_rule(ParseSession* session,
             frame->at++;
             return TRUE;
         }
-        lxa_css_component_range_t part;
-        if (lxa_css_blocks_next(blocks, at, &part) != LXA_OK || part.after <= at || part.after > frame->after)
+        Component part;
+        if (!component(session, blocks, at, frame->after, token.kind, &part))
             return FALSE;
         frame->at = part.after;
         if (token.kind == LXA_CSS_LEFT_BRACE) {
@@ -364,7 +470,7 @@ typedef struct {
  * components: a nested semicolon or !important is part of the value. */
 static gboolean declarations(ParseSession* session,
                              lxa_css_tokens_t* tokens,
-                             lxa_css_blocks_t* blocks,
+                             Blocks* blocks,
                              RuleFrame frame,
                              Declarations* list) {
     gboolean no_more_blocks = FALSE;
@@ -405,8 +511,8 @@ static gboolean declarations(ParseSession* session,
             size_t at = frame.at++;
             if (t.kind == LXA_CSS_LEFT_BRACE || t.kind == LXA_CSS_FUNCTION || t.kind == LXA_CSS_LEFT_PAREN ||
                 t.kind == LXA_CSS_LEFT_SQUARE) {
-                lxa_css_component_range_t part;
-                if (lxa_css_blocks_next(blocks, at, &part) != LXA_OK || part.after <= at || part.after > frame.after)
+                Component part;
+                if (!component(session, blocks, at, frame.after, t.kind, &part))
                     return FALSE;
                 frame.at = part.after;
                 if (!brace_after && t.kind == LXA_CSS_LEFT_BRACE)
@@ -584,7 +690,7 @@ static gboolean property_text(ParseSession* session,
 
 static gboolean emit_rule(ParseSession* session,
                           lxa_css_tokens_t* tokens,
-                          lxa_css_blocks_t* blocks,
+                          Blocks* blocks,
                           const SheetRule* rule,
                           lxa_span_t source,
                           const lxa_allocator_t* allocator) {
@@ -671,11 +777,11 @@ selectors_done:
 
 static gboolean walk(ParseSession* session,
                      lxa_css_tokens_t* tokens,
-                     lxa_css_blocks_t* blocks,
+                     Blocks* blocks,
                      lxa_span_t source,
                      unsigned depth,
                      const lxa_allocator_t* allocator) {
-    RuleFrame frames[RSVG_MAX_CSS_MEDIA_DEPTH] = {{0, lxa_css_blocks_end(blocks)}};
+    RuleFrame frames[RSVG_MAX_CSS_MEDIA_DEPTH] = {{0, blocks->end}};
     size_t level = 1;
     gboolean past_imports = FALSE;
     while (level) {
@@ -728,7 +834,7 @@ static gboolean parse_sheet(ParseSession* session, const char* source, size_t le
     lxa_allocator_t allocator = session->engine->allocator;
     lxa_css_byte_stream_t* stream = NULL;
     lxa_css_tokens_t* tokens = NULL;
-    lxa_css_blocks_t* blocks = NULL;
+    Blocks blocks;
     lxa_span_t bytes = {(const uint8_t*)source, length};
     size_t consumed;
     gboolean scanned;
@@ -744,11 +850,11 @@ static gboolean parse_sheet(ParseSession* session, const char* source, size_t le
               lxa_css_byte_stream_finish(stream, tokens) == LXA_CSS_SCAN_OK;
     /* Tokens own their cooked values. Do not hold the scalar buffer through nested imports. */
     lxa_css_byte_stream_destroy(stream);
-    if (!scanned || lxa_css_blocks_create(&allocator, &session->budget, &blocks) != LXA_OK)
+    if (!scanned || lxa_vector_init(&blocks.entries, &allocator, sizeof(Block)) != LXA_OK)
         goto tokens_done;
-    if (lxa_css_blocks_build(blocks, tokens) == LXA_OK)
-        ok = walk(session, tokens, blocks, bytes, depth, &allocator);
-    lxa_css_blocks_destroy(blocks);
+    if (lxa_vector_bind_budget(&blocks.entries, &session->budget) == LXA_OK && index_blocks(session, tokens, &blocks))
+        ok = walk(session, tokens, &blocks, bytes, depth, &allocator);
+    lxa_vector_destroy(&blocks.entries);
 tokens_done:
     lxa_css_tokens_destroy(tokens);
     return ok;
