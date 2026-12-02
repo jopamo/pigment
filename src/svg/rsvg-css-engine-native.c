@@ -88,13 +88,14 @@ static gboolean import_sheet(ParseSession* session,
  * failure rejects the sheet. All token spans stay borrowed until the copy. */
 static gboolean selector_key(ParseSession* session,
                              lxa_css_tokens_t* tokens,
-                             lxa_css_selector_range_t range,
+                             size_t first,
+                             size_t after,
                              char key[RSVG_MAX_CSS_SELECTOR_LENGTH + 1],
                              size_t* length) {
     lxa_span_t parts[3] = {0}; /* tag, class, id */
     gboolean dot = FALSE, started = FALSE, trailing = FALSE, universal = FALSE;
     *length = 0;
-    for (size_t at = range.first; at < range.after; at++) {
+    for (size_t at = first; at < after; at++) {
         lxa_css_token_t t;
         lxa_span_t text;
         if (lxa_budget_charge(&session->budget, LXA_BUDGET_WORK, 1, NULL) != LXA_OK ||
@@ -163,6 +164,48 @@ static gboolean selector_key(ParseSession* session,
     return TRUE;
 }
 
+/* Record only top-level comma positions. A single selector borrows the rule
+ * bounds without allocating. An empty segment invalidates the whole prelude,
+ * including selectors before it; validate before publishing declarations. */
+static gboolean split_selectors(ParseSession* session,
+                                lxa_css_tokens_t* tokens,
+                                lxa_css_blocks_t* blocks,
+                                const lxa_css_rule_t* rule,
+                                lxa_vector_t* commas,
+                                size_t* count) {
+    gboolean nonempty = FALSE;
+    *count = 0;
+    for (size_t at = rule->prelude_first; at < rule->prelude_after;) {
+        lxa_css_token_t t;
+        lxa_span_t text;
+        if (lxa_budget_charge(&session->budget, LXA_BUDGET_WORK, 1, NULL) != LXA_OK ||
+            lxa_css_tokens_get(tokens, at, &t, &text) != LXA_OK)
+            return FALSE;
+        if (t.kind == LXA_CSS_COMMA) {
+            if (!nonempty)
+                return TRUE;
+            if (lxa_vector_length(commas) >= RSVG_MAX_CSS_RULES || lxa_vector_push(commas, &at) != LXA_OK)
+                return FALSE;
+            nonempty = FALSE;
+            at++;
+        }
+        else {
+            lxa_css_component_range_t part;
+            if (lxa_css_blocks_next(blocks, at, &part) != LXA_OK || part.after <= at ||
+                part.after > rule->prelude_after)
+                return FALSE;
+            nonempty |= t.kind != LXA_CSS_WHITESPACE;
+            at = part.after;
+        }
+    }
+    if (nonempty) {
+        *count = lxa_vector_length(commas) + 1;
+        if (*count > RSVG_MAX_CSS_RULES)
+            return FALSE;
+    }
+    return TRUE;
+}
+
 static gboolean emit_rule(ParseSession* session,
                           lxa_css_tokens_t* tokens,
                           lxa_css_blocks_t* blocks,
@@ -170,27 +213,28 @@ static gboolean emit_rule(ParseSession* session,
                           lxa_span_t source,
                           const lxa_allocator_t* allocator) {
     lxa_css_declarations_t* declarations = NULL;
-    lxa_css_selector_list_t* selectors = NULL;
+    lxa_vector_t commas;
+    size_t selector_count;
     lxa_buffer_t value;
     char key[RSVG_MAX_CSS_SELECTOR_LENGTH + 1];
     gboolean ok = FALSE;
     if (++session->rules > RSVG_MAX_CSS_RULES)
         return FALSE;
-    if (lxa_css_declarations_create(allocator, blocks, &declarations) != LXA_OK)
+    if (lxa_vector_init(&commas, allocator, sizeof(size_t)) != LXA_OK)
         return FALSE;
-    if (lxa_css_selector_list_create(allocator, blocks, &selectors) != LXA_OK)
-        goto declarations_done;
-    if (lxa_buffer_init(&value, allocator) != LXA_OK)
+    if (lxa_vector_bind_budget(&commas, &session->budget) != LXA_OK ||
+        !split_selectors(session, tokens, blocks, rule, &commas, &selector_count))
         goto selectors_done;
-    if (lxa_buffer_bind_budget(&value, lxa_css_blocks_budget(blocks)) != LXA_OK)
-        goto value_done;
-    if (lxa_css_selector_list_build(selectors, tokens, blocks, rule->prelude_first, rule->prelude_after,
-                                    RSVG_MAX_CSS_RULES) != LXA_OK)
-        goto value_done;
-    if (lxa_css_selector_list_length(selectors) == 0) {
+    if (!selector_count) {
         ok = TRUE;
-        goto value_done;
+        goto selectors_done;
     }
+    if (lxa_css_declarations_create(allocator, blocks, &declarations) != LXA_OK)
+        goto selectors_done;
+    if (lxa_buffer_init(&value, allocator) != LXA_OK)
+        goto declarations_done;
+    if (lxa_buffer_bind_budget(&value, &session->budget) != LXA_OK)
+        goto value_done;
     if (lxa_css_declarations_build(declarations, tokens, blocks, rule->block_open + 1, rule->block_after,
                                    RSVG_MAX_CSS_DECLARATIONS - session->declarations) != LXA_OK)
         goto value_done;
@@ -209,12 +253,18 @@ static gboolean emit_rule(ParseSession* session,
             lxa_css_value_text(tokens, blocks, decl.value_first, decl.value_after, source, RSVG_MAX_CSS_SIZE, &value) !=
                 LXA_OK)
             goto value_done;
-        for (size_t s = 0; s < lxa_css_selector_list_length(selectors); s++) {
-            lxa_css_selector_range_t range;
-            size_t key_length;
-            if (lxa_css_selector_list_get(selectors, s, &range) != LXA_OK ||
-                !selector_key(session, tokens, range, key, &key_length))
+        size_t first = rule->prelude_first;
+        for (size_t s = 0; s < selector_count; s++) {
+            size_t key_length, after = rule->prelude_after;
+            if (s + 1 < selector_count) {
+                void* position;
+                if (lxa_vector_at(&commas, s, &position) != LXA_OK)
+                    goto value_done;
+                after = *(const size_t*)position;
+            }
+            if (!selector_key(session, tokens, first, after, key, &key_length))
                 goto value_done;
+            first = after + 1;
             if (!key_length)
                 continue;
             /* Estimate retained hash/strings overhead before publishing. */
@@ -238,10 +288,10 @@ static gboolean emit_rule(ParseSession* session,
     ok = TRUE;
 value_done:
     lxa_buffer_destroy(&value);
-selectors_done:
-    lxa_css_selector_list_destroy(selectors);
 declarations_done:
     lxa_css_declarations_destroy(declarations);
+selectors_done:
+    lxa_vector_destroy(&commas);
     return ok;
 }
 
