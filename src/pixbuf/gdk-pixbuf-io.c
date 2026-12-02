@@ -255,9 +255,8 @@ static gboolean scan_string(const char** pos, GString* out) {
     return TRUE;
 }
 
-static gboolean scan_int(const char** pos, int* out) {
-    size_t i = 0;
-    char buf[32];
+static gboolean scan_uint(const char** pos, guint32 limit, guint32* out) {
+    guint64 value = 0;
     const char* p = *pos;
 
     while (g_ascii_isspace(*p))
@@ -266,19 +265,17 @@ static gboolean scan_int(const char** pos, int* out) {
     if (*p < '0' || *p > '9')
         return FALSE;
 
-    while ((*p >= '0') && (*p <= '9') && i < sizeof(buf)) {
-        buf[i] = *p;
-        i++;
-        p++;
-    }
+    const char* start = p;
+    do {
+        /* Preserve the cache reader's 31-digit field limit, including leading zeros. */
+        if (p - start == 31)
+            return FALSE;
+        value = value * 10 + (*p++ - '0');
+        if (value > limit)
+            return FALSE;
+    } while (*p >= '0' && *p <= '9');
 
-    if (i == sizeof(buf))
-        return FALSE;
-    else
-        buf[i] = '\0';
-
-    *out = atoi(buf);
-
+    *out = (guint32)value;
     *pos = p;
 
     return TRUE;
@@ -379,7 +376,6 @@ static gboolean gdk_pixbuf_io_init_modules(const char* filename, GError** error)
     GString* tmp_buf = g_string_new(NULL);
     gboolean have_error = FALSE;
     GdkPixbufModule* module = NULL;
-    int flags = 0;
     int n_patterns = 0;
     GdkPixbufModulePattern* pattern;
     GError* local_error = NULL;
@@ -450,12 +446,11 @@ static gboolean gdk_pixbuf_io_init_modules(const char* filename, GError** error)
             module->info->name = g_strdup(tmp_buf->str);
             module->module_name = module->info->name;
 
-            flags = 0;
-            if (!scan_int(&p, &flags)) {
+            if (!scan_uint(&p, G_MAXUINT32, &module->info->flags)) {
                 g_warning("Error parsing loader info in '%s'\n  %s", filename, line_buf);
                 have_error = TRUE;
+                goto next_line;
             }
-            module->info->flags = flags;
 
             if (!scan_string(&p, tmp_buf)) {
                 g_warning("Error parsing loader info in '%s'\n  %s", filename, line_buf);
@@ -521,8 +516,10 @@ static gboolean gdk_pixbuf_io_init_modules(const char* filename, GError** error)
             else
                 pattern->mask = NULL;
 
-            if (!scan_int(&p, &pattern->relevance))
+            guint32 relevance;
+            if (!scan_uint(&p, G_MAXINT, &relevance))
                 goto context_error;
+            pattern->relevance = (int)relevance;
 
             goto next_line;
 
