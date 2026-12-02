@@ -51,25 +51,9 @@ static int loader_sanity_check(const char* path, GdkPixbufFormat* info, GdkPixbu
     const char* error = "";
 
     for (pattern = info->signature; pattern->prefix; pattern++) {
-        int prefix_len = strlen(pattern->prefix);
-        if (prefix_len == 0) {
-            error = "empty pattern";
-
+        error = _gdk_pixbuf_pattern_error(pattern);
+        if (error)
             goto error;
-        }
-        if (pattern->mask) {
-            int mask_len = strlen(pattern->mask);
-            if (mask_len != prefix_len) {
-                error = "mask length mismatch";
-
-                goto error;
-            }
-            if (strspn(pattern->mask, " !xzn*") < (size_t)mask_len) {
-                error = "bad char in mask";
-
-                goto error;
-            }
-        }
     }
 
     if (!vtable->load && !vtable->begin_load && !vtable->load_animation) {

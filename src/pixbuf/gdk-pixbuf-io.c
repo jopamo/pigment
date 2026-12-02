@@ -493,6 +493,8 @@ static gboolean gdk_pixbuf_io_init_modules(const char* filename, GError** error)
                 goto parse_error;
             if (!*pattern->mask)
                 g_clear_pointer(&pattern->mask, g_free);
+            if (_gdk_pixbuf_pattern_error(pattern))
+                goto parse_error;
 
             guint32 relevance;
             if (!scan_uint(&p, G_MAXINT, &relevance))

@@ -27,6 +27,7 @@
 
 #include <stdio.h>
 #include <math.h>
+#include <string.h>
 
 #include <glib-object.h>
 
@@ -115,6 +116,20 @@ static inline gboolean _gdk_pixbuf_pixel_data_size(int width,
 }
 
 #ifdef GDK_PIXBUF_ENABLE_BACKEND
+
+/* Used before emitting a pattern and after decoding it from the cache. */
+static inline const char* _gdk_pixbuf_pattern_error(const GdkPixbufModulePattern* pattern) {
+    if (!*pattern->prefix)
+        return "empty pattern";
+    if (pattern->mask) {
+        size_t len = strlen(pattern->mask);
+        if (len != strlen(pattern->prefix))
+            return "mask length mismatch";
+        if (strspn(pattern->mask, " !xzn*") != len)
+            return "bad char in mask";
+    }
+    return NULL;
+}
 
 GdkPixbufModule* _gdk_pixbuf_get_module(guchar* buffer, guint size, const gchar* filename, GError** error);
 GdkPixbufModule* _gdk_pixbuf_get_named_module(const char* name, GError** error);
