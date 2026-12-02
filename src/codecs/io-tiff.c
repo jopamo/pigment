@@ -640,6 +640,25 @@ static guint16 tiff_parse_save_tag(const char* text, int base) {
     return *end == '\0' ? (guint16)value : 0;
 }
 
+static gboolean tiff_parse_dpi(const char* key, const char* text, float* dpi, GError** error) {
+    char* end;
+    gint64 value = g_ascii_strtoll(text, &end, 10);
+    if (value <= 0 || *end != '\0') {
+        g_set_error(error, GDK_PIXBUF_ERROR, GDK_PIXBUF_ERROR_BAD_OPTION,
+                    "TIFF %s must be greater than zero; value “%s” is not allowed.", key, text);
+        return FALSE;
+    }
+    /* libtiff stores resolution as a float, then writes an unsigned RATIONAL. */
+    float rounded = (float)value;
+    if (value > G_MAXUINT32 || (double)rounded > G_MAXUINT32) {
+        g_set_error(error, GDK_PIXBUF_ERROR, GDK_PIXBUF_ERROR_BAD_OPTION,
+                    "TIFF %s exceeds the resolution range; value “%s” is not allowed.", key, text);
+        return FALSE;
+    }
+    *dpi = rounded;
+    return TRUE;
+}
+
 static gboolean gdk_pixbuf__tiff_image_save_to_callback(GdkPixbufSaveFunc save_func,
                                                         gpointer user_data,
                                                         GdkPixbuf* pixbuf,
@@ -725,7 +744,6 @@ static gboolean gdk_pixbuf__tiff_image_save_to_callback(GdkPixbufSaveFunc save_f
         goto cleanup;
     }
 
-    pixels = gdk_pixbuf_get_pixels(pixbuf);
     TIFFSetField(tiff, TIFFTAG_COMPRESSION, codec);
     if (bps == 1) {
         TIFFSetField(tiff, TIFFTAG_BITSPERSAMPLE, 1);
@@ -760,6 +778,19 @@ static gboolean gdk_pixbuf__tiff_image_save_to_callback(GdkPixbufSaveFunc save_f
         }
     }
 
+    if (x_dpi != NULL && y_dpi != NULL) {
+        float x_resolution, y_resolution;
+        if (!tiff_parse_dpi("x-dpi", x_dpi, &x_resolution, error) ||
+            !tiff_parse_dpi("y-dpi", y_dpi, &y_resolution, error)) {
+            retval = FALSE;
+            goto cleanup;
+        }
+        TIFFSetField(tiff, TIFFTAG_RESOLUTIONUNIT, RESUNIT_INCH);
+        TIFFSetField(tiff, TIFFTAG_XRESOLUTION, x_resolution);
+        TIFFSetField(tiff, TIFFTAG_YRESOLUTION, y_resolution);
+    }
+
+    pixels = gdk_pixbuf_get_pixels(pixbuf);
     TIFFSetField(tiff, TIFFTAG_ROWSPERSTRIP, height);
     TIFFSetField(tiff, TIFFTAG_FILLORDER, FILLORDER_MSB2LSB);
     TIFFSetField(tiff, TIFFTAG_PLANARCONFIG, PLANARCONFIG_CONTIG);
@@ -837,35 +868,6 @@ static gboolean gdk_pixbuf__tiff_image_save_to_callback(GdkPixbufSaveFunc save_f
         g_set_error_literal(error, GDK_PIXBUF_ERROR, GDK_PIXBUF_ERROR_FAILED, "Failed to write TIFF data");
         retval = FALSE;
         goto cleanup;
-    }
-
-    if (x_dpi != NULL && y_dpi != NULL) {
-        char* endptr = NULL;
-        uint16_t resolution_unit = RESUNIT_INCH;
-        float x_dpi_value, y_dpi_value;
-
-        x_dpi_value = strtol(x_dpi, &endptr, 10);
-        if (x_dpi[0] != '\0' && *endptr != '\0')
-            x_dpi_value = -1;
-        if (x_dpi_value <= 0) {
-            g_set_error(error, GDK_PIXBUF_ERROR, GDK_PIXBUF_ERROR_BAD_OPTION,
-                        "TIFF x-dpi must be greater than zero; value “%s” is not allowed.", x_dpi);
-            retval = FALSE;
-            goto cleanup;
-        }
-        y_dpi_value = strtol(y_dpi, &endptr, 10);
-        if (y_dpi[0] != '\0' && *endptr != '\0')
-            y_dpi_value = -1;
-        if (y_dpi_value <= 0) {
-            g_set_error(error, GDK_PIXBUF_ERROR, GDK_PIXBUF_ERROR_BAD_OPTION,
-                        "TIFF y-dpi must be greater than zero; value “%s” is not allowed.", y_dpi);
-            retval = FALSE;
-            goto cleanup;
-        }
-
-        TIFFSetField(tiff, TIFFTAG_RESOLUTIONUNIT, resolution_unit);
-        TIFFSetField(tiff, TIFFTAG_XRESOLUTION, x_dpi_value);
-        TIFFSetField(tiff, TIFFTAG_YRESOLUTION, y_dpi_value);
     }
 
     TIFFClose(tiff);
