@@ -830,11 +830,8 @@ static gboolean real_save_png(GdkPixbuf* pixbuf,
     guchar* icc_profile = NULL;
     gsize icc_profile_size = 0;
     SaveToFunctionIoPtr to_callback_ioptr;
-    volatile int num_keys = 0;
-    volatile png_textp text_ptr = NULL;
-    volatile GArray* text_data = NULL;
-
-    text_data = g_array_sized_new(FALSE, TRUE, sizeof(png_text), n_keys);
+    int num_keys = 0;
+    png_textp text_ptr = NULL;
 
     for (int i = 0; i < n_keys; i++) {
         const char* key = keys[i];
@@ -842,8 +839,8 @@ static gboolean real_save_png(GdkPixbuf* pixbuf,
 
         if (strncmp(key, "tEXt::", 6) == 0) {
             const char* unprefixed_key = key + 6;
-            int len = strlen(unprefixed_key);
-            png_text text;
+            gsize len = strlen(unprefixed_key);
+            png_text text = {0};
 
             if (len < 1 || len > 79) {
                 /* Translators notice: '%s' is the name of the
@@ -857,8 +854,8 @@ static gboolean real_save_png(GdkPixbuf* pixbuf,
                 goto cleanup;
             }
 
-            for (int i = 0; i < len; i++) {
-                if ((guchar)unprefixed_key[i] > 127) {
+            for (gsize j = 0; j < len; j++) {
+                if ((guchar)unprefixed_key[j] > 127) {
                     /* Translators notice: '%s' is the name of
                      * the PNG text key
                      */
@@ -869,8 +866,16 @@ static gboolean real_save_png(GdkPixbuf* pixbuf,
                 }
             }
 
+            if (text_ptr == NULL) {
+                text_ptr = g_try_new(png_text, n_keys - i);
+                if (text_ptr == NULL) {
+                    g_set_error_literal(error, GDK_PIXBUF_ERROR, GDK_PIXBUF_ERROR_INSUFFICIENT_MEMORY,
+                                        "Insufficient memory for PNG text entries");
+                    success = FALSE;
+                    goto cleanup;
+                }
+            }
             text.compression = PNG_TEXT_COMPRESSION_NONE;
-            text.key = g_strdup(unprefixed_key);
             text.text = g_convert(value, -1, "ISO-8859-1", "UTF-8", NULL, &text.text_length, NULL);
 
 #ifdef PNG_iTXt_SUPPORTED
@@ -892,7 +897,8 @@ static gboolean real_save_png(GdkPixbuf* pixbuf,
                 goto cleanup;
             }
 
-            g_array_append_val((GArray*)text_data, text);
+            text.key = g_strdup(unprefixed_key);
+            text_ptr[num_keys++] = text;
         }
         else if (strcmp(key, "icc-profile") == 0) {
             g_free(icc_profile);
@@ -945,24 +951,6 @@ static gboolean real_save_png(GdkPixbuf* pixbuf,
     has_alpha = gdk_pixbuf_get_has_alpha(pixbuf);
     pixels = gdk_pixbuf_get_pixels(pixbuf);
 
-    if (((GArray*)text_data)->len > 0) {
-        png_textp new_text_ptr;
-
-        num_keys = ((GArray*)text_data)->len;
-        new_text_ptr = g_new(png_text, num_keys);
-        memcpy(new_text_ptr, ((GArray*)text_data)->data, num_keys * sizeof(png_text));
-        text_ptr = new_text_ptr;
-        g_array_unref((GArray*)text_data);
-        text_data = NULL;
-    }
-    else {
-        if (text_data != NULL)
-            g_array_unref((GArray*)text_data);
-        num_keys = 0;
-        text_ptr = NULL;
-        text_data = NULL;
-    }
-
     /* Guaranteed by the caller. */
     g_assert(w >= 0);
     g_assert(h >= 0);
@@ -987,7 +975,7 @@ static gboolean real_save_png(GdkPixbuf* pixbuf,
     }
 
     if (num_keys > 0) {
-        png_set_text(png_ptr, info_ptr, (png_textp)text_ptr, num_keys);
+        png_set_text(png_ptr, info_ptr, text_ptr, num_keys);
     }
 
     if (to_callback) {
@@ -1048,30 +1036,11 @@ cleanup:
         png_destroy_write_struct(&png_ptr, &info_ptr);
     }
 
-    if (text_ptr != NULL) {
-        for (int i = 0; i < num_keys; i++) {
-            png_textp text = &((png_textp)text_ptr)[i];
-
-            g_free(text->text);
-            g_free(text->key);
-        }
-
-        g_free((png_textp)text_ptr);
-        text_ptr = NULL;
+    for (int i = 0; i < num_keys; i++) {
+        g_free(text_ptr[i].text);
+        g_free(text_ptr[i].key);
     }
-
-    if (text_data != NULL) {
-        for (guint i = 0; i < ((GArray*)text_data)->len; i++) {
-            png_textp text = &g_array_index(((GArray*)text_data), png_text, i);
-
-            g_free(text->text);
-            g_free(text->key);
-        }
-
-        g_array_unref((GArray*)text_data);
-        text_data = NULL;
-    }
-
+    g_free(text_ptr);
     g_free(icc_profile);
 
     return success;
