@@ -630,6 +630,17 @@ static void copy_gray_row(gint* dest, guchar* src, gint width, gboolean has_alph
     }
 }
 
+/* Zero is not a supported compression or sample depth. */
+static guint16 tiff_parse_save_tag(const char* text, int base) {
+    char* end;
+    gint64 value = g_ascii_strtoll(text, &end, base);
+    if (value <= 0 || value > G_MAXUINT16)
+        return 0;
+    while (g_ascii_isspace(*end))
+        end++;
+    return *end == '\0' ? (guint16)value : 0;
+}
+
 static gboolean gdk_pixbuf__tiff_image_save_to_callback(GdkPixbufSaveFunc save_func,
                                                         gpointer user_data,
                                                         GdkPixbuf* pixbuf,
@@ -639,7 +650,7 @@ static gboolean gdk_pixbuf__tiff_image_save_to_callback(GdkPixbufSaveFunc save_f
     TIFF* tiff;
     gint width, height, rowstride;
     const gchar* bits_per_sample = NULL;
-    long bps;
+    guint16 bps;
     const gchar* compression = NULL;
     guchar* pixels;
     gboolean has_alpha;
@@ -665,7 +676,6 @@ static gboolean gdk_pixbuf__tiff_image_save_to_callback(GdkPixbufSaveFunc save_f
     }
 
     rowstride = gdk_pixbuf_get_rowstride(pixbuf);
-    pixels = gdk_pixbuf_get_pixels(pixbuf);
 
     has_alpha = gdk_pixbuf_get_has_alpha(pixbuf);
 
@@ -700,38 +710,31 @@ static gboolean gdk_pixbuf__tiff_image_save_to_callback(GdkPixbufSaveFunc save_f
         }
     }
 
-    /* Use 8 bits per sample by default, if none was recorded or
-       specified. */
-    if (!bits_per_sample)
-        bits_per_sample = "8";
-
-    /* Use DEFLATE compression (8) by default, if none was recorded
-       or specified. */
-    if (!compression)
-        compression = "8";
-
-    /* libtiff supports a number of 'codecs' such as:
-       1 None, 2 Huffman, 5 LZW, 7 JPEG, 8 Deflate, see tiff.h */
-    codec = strtol(compression, NULL, 0);
-
-    if (TIFFIsCODECConfigured(codec))
-        TIFFSetField(tiff, TIFFTAG_COMPRESSION, codec);
-    else {
+    /* Defaults: DEFLATE compression and 8 bits per sample. */
+    codec = compression ? tiff_parse_save_tag(compression, 0) : 8;
+    if (!codec || !TIFFIsCODECConfigured(codec)) {
         g_set_error_literal(error, GDK_PIXBUF_ERROR, GDK_PIXBUF_ERROR_FAILED,
                             "TIFF compression doesn’t refer to a valid codec.");
         retval = FALSE;
         goto cleanup;
     }
+    bps = bits_per_sample ? tiff_parse_save_tag(bits_per_sample, 10) : 8;
+    if (bps != 1 && bps != 8) {
+        g_set_error_literal(error, GDK_PIXBUF_ERROR, GDK_PIXBUF_ERROR_FAILED,
+                            "TIFF bits-per-sample doesn’t contain a supported value.");
+        retval = FALSE;
+        goto cleanup;
+    }
 
-    /* We support 1-bit or 8-bit saving */
-    bps = atol(bits_per_sample);
+    pixels = gdk_pixbuf_get_pixels(pixbuf);
+    TIFFSetField(tiff, TIFFTAG_COMPRESSION, codec);
     if (bps == 1) {
         TIFFSetField(tiff, TIFFTAG_BITSPERSAMPLE, 1);
         TIFFSetField(tiff, TIFFTAG_SAMPLESPERPIXEL, 1);
         TIFFSetField(tiff, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_MINISBLACK);
         TIFFSetField(tiff, TIFFTAG_COMPRESSION, COMPRESSION_CCITTFAX4);
     }
-    else if (bps == 8) {
+    else {
         TIFFSetField(tiff, TIFFTAG_BITSPERSAMPLE, 8);
         TIFFSetField(tiff, TIFFTAG_SAMPLESPERPIXEL, has_alpha ? 4 : 3);
         TIFFSetField(tiff, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_RGB);
@@ -756,13 +759,6 @@ static gboolean gdk_pixbuf__tiff_image_save_to_callback(GdkPixbufSaveFunc save_f
             TIFFSetField(tiff, TIFFTAG_ICCPROFILE, icc_profile_size, icc_profile_buf);
             g_free(icc_profile_buf);
         }
-    }
-    else {
-        /* The passed bits-per-sample is not supported. */
-        g_set_error_literal(error, GDK_PIXBUF_ERROR, GDK_PIXBUF_ERROR_FAILED,
-                            "TIFF bits-per-sample doesn’t contain a supported value.");
-        retval = FALSE;
-        goto cleanup;
     }
 
     TIFFSetField(tiff, TIFFTAG_ROWSPERSTRIP, height);
