@@ -29,15 +29,12 @@
 #include <math.h>
 #include <glib-object.h>
 
-#include "gdk-pixbuf-core.h"
-#include "gdk-pixbuf-io.h"
+#include "gdk-pixbuf-private.h"
 
 /* Helper macros to convert between density units */
 #define DPI_TO_DPM(value) ((png_uint_32)(((guint64)(value) * 10000 + 127) / 254))
 #define DPM_TO_DPI(value) ((int)round((value) * 25.4 / 1000))
 #define PNG_MAX_DPI (((guint64)G_MAXUINT32 * 254 + 126) / 10000)
-
-#define DEFAULT_FILL_COLOR 0x979899ff
 
 /* Return the number of read passes, or zero on error. */
 static int setup_png_transformations(png_structp png_read_ptr,
@@ -807,9 +804,7 @@ static gboolean real_save_png(GdkPixbuf* pixbuf,
                               gpointer user_data) {
     png_structp png_ptr = NULL;
     png_infop info_ptr;
-    guchar* pixels;
-    int y;
-    png_bytep row_ptr;
+    GBytes* backing = NULL;
     png_color_8 sig_bit;
     int w, h, rowstride;
     int has_alpha;
@@ -940,7 +935,9 @@ static gboolean real_save_png(GdkPixbuf* pixbuf,
     h = gdk_pixbuf_get_height(pixbuf);
     rowstride = gdk_pixbuf_get_rowstride(pixbuf);
     has_alpha = gdk_pixbuf_get_has_alpha(pixbuf);
-    pixels = gdk_pixbuf_get_pixels(pixbuf);
+    /* A write callback can request writable pixels while libpng is using a row. */
+    if (pixbuf->storage == STORAGE_BYTES)
+        backing = gdk_pixbuf_read_pixel_bytes(pixbuf);
 
     /* Guaranteed by the caller. */
     g_assert(w >= 0);
@@ -1015,9 +1012,8 @@ static gboolean real_save_png(GdkPixbuf* pixbuf,
     png_write_info(png_ptr, info_ptr);
     png_set_packing(png_ptr);
 
-    for (y = 0; y < h; y++) {
-        row_ptr = pixels + (gsize)y * rowstride;
-        png_write_rows(png_ptr, &row_ptr, 1);
+    for (int y = 0; y < h; y++) {
+        png_write_row(png_ptr, gdk_pixbuf_read_pixels(pixbuf) + (gsize)y * rowstride);
     }
 
     png_write_end(png_ptr, info_ptr);
@@ -1033,6 +1029,7 @@ cleanup:
     }
     g_free(text_ptr);
     g_free(icc_profile);
+    g_clear_pointer(&backing, g_bytes_unref);
 
     return success;
 }
