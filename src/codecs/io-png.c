@@ -795,6 +795,16 @@ static void png_save_to_callback_flush_func(png_structp png_ptr) {
     ;
 }
 
+static int png_parse_save_number(const char* text, int minimum, int maximum) {
+    char* end;
+    gint64 value = g_ascii_strtoll(text, &end, 10);
+    if (end == text || value < minimum || value > maximum)
+        return -1;
+    while (g_ascii_isspace(*end))
+        end++;
+    return *end == '\0' ? (int)value : -1;
+}
+
 static gboolean real_save_png(GdkPixbuf* pixbuf,
                               int n_keys,
                               gchar** keys,
@@ -896,10 +906,8 @@ static gboolean real_save_png(GdkPixbuf* pixbuf,
             }
         }
         else if (strcmp(key, "compression") == 0) {
-            char* endptr = NULL;
-
-            compression = strtol(value, &endptr, 10);
-            if (endptr == value || (compression < 0 || compression > 9)) {
+            compression = png_parse_save_number(value, 0, 9);
+            if (compression < 0) {
                 g_set_error(error, GDK_PIXBUF_ERROR, GDK_PIXBUF_ERROR_BAD_OPTION,
                             "PNG compression level must be a value between 0 and 9; value “%s” is invalid", value);
                 success = FALSE;
@@ -908,11 +916,9 @@ static gboolean real_save_png(GdkPixbuf* pixbuf,
         }
         else if (strcmp(key, "x-dpi") == 0 || strcmp(key, "y-dpi") == 0) {
             gboolean is_horizontal = strcmp(key, "x-dpi") == 0;
-            char* endptr = NULL;
+            int dpi = png_parse_save_number(value, 1, PNG_MAX_DPI);
 
-            long dpi = strtol(value, &endptr, 10);
-
-            if (endptr == value || dpi <= 0 || (guint64)dpi > PNG_MAX_DPI) {
+            if (dpi < 0) {
                 g_set_error(error, GDK_PIXBUF_ERROR, GDK_PIXBUF_ERROR_BAD_OPTION,
                             "PNG %s must be between 1 and %" G_GUINT64_FORMAT "; value “%s” is not allowed",
                             is_horizontal ? "x-dpi" : "y-dpi", PNG_MAX_DPI, value);
