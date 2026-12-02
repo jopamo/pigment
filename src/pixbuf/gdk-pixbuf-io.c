@@ -378,7 +378,7 @@ static gboolean gdk_pixbuf_io_init_modules(const char* filename, GError** error)
     int n_patterns = 0;
     GdkPixbufModulePattern* pattern;
     GError* local_error = NULL;
-    guint num_formats;
+    gboolean added = FALSE;
 
     channel = g_io_channel_new_file(filename, "r", &local_error);
     if (!channel) {
@@ -395,8 +395,6 @@ static gboolean gdk_pixbuf_io_init_modules(const char* filename, GError** error)
         return FALSE;
     }
 
-    num_formats = g_slist_length(file_formats);
-
     while (!have_error && g_io_channel_read_line(channel, &line_buf, NULL, &term, NULL) == G_IO_STATUS_NORMAL) {
         char* p = line_buf;
 
@@ -404,9 +402,18 @@ static gboolean gdk_pixbuf_io_init_modules(const char* filename, GError** error)
 
         if (!skip_space(&p)) {
             /* Blank line marking the end of a module */
-            if (module && *p != '#') {
+            if (module) {
+                /* The extensions line is the last required part of a record. */
+                if (!module->info || !module->info->extensions) {
+                    g_warning("Incomplete loader record in '%s'", filename);
+                    have_error = TRUE;
+                    goto next_line;
+                }
+                if (!module->info->signature)
+                    module->info->signature = g_new0(GdkPixbufModulePattern, 1);
                 file_formats = g_slist_prepend(file_formats, module);
                 module = NULL;
+                added = TRUE;
             }
 
             goto next_line;
@@ -510,7 +517,7 @@ static gboolean gdk_pixbuf_io_init_modules(const char* filename, GError** error)
     }
 #endif
 
-    if (g_slist_length(file_formats) <= num_formats) {
+    if (!added) {
         char* filename_utf8 = g_filename_display_name(filename);
         g_set_error(error, G_IO_ERROR, G_IO_ERROR_NOT_INITIALIZED, "No new GdkPixbufModule loaded from '%s'",
                     filename_utf8);
