@@ -375,8 +375,7 @@ static gboolean gdk_pixbuf_io_init_modules(const char* filename, GError** error)
     gsize term;
     gboolean have_error = FALSE;
     GdkPixbufModule* module = NULL;
-    int n_patterns = 0;
-    GdkPixbufModulePattern* pattern;
+    gsize n_patterns = 0, pattern_slots = 0;
     GError* local_error = NULL;
     gboolean added = FALSE;
 
@@ -411,6 +410,13 @@ static gboolean gdk_pixbuf_io_init_modules(const char* filename, GError** error)
                 }
                 if (!module->info->signature)
                     module->info->signature = g_new0(GdkPixbufModulePattern, 1);
+                else if (pattern_slots > n_patterns + 1) {
+                    /* Release construction slack before retaining the record. */
+                    GdkPixbufModulePattern* compact =
+                        g_try_renew(GdkPixbufModulePattern, module->info->signature, n_patterns + 1);
+                    if (compact)
+                        module->info->signature = compact;
+                }
                 file_formats = g_slist_prepend(file_formats, module);
                 module = NULL;
                 added = TRUE;
@@ -426,6 +432,7 @@ static gboolean gdk_pixbuf_io_init_modules(const char* filename, GError** error)
             /* Read a module location */
             module = g_new0(GdkPixbufModule, 1);
             n_patterns = 0;
+            pattern_slots = 0;
 
             module->module_path = scan_string(&p);
             if (!module->module_path)
@@ -476,14 +483,20 @@ static gboolean gdk_pixbuf_io_init_modules(const char* filename, GError** error)
                 goto parse_error;
         }
         else {
-            n_patterns++;
-            module->info->signature = (GdkPixbufModulePattern*)g_realloc(
-                module->info->signature, (n_patterns + 1) * sizeof(GdkPixbufModulePattern));
-            pattern = module->info->signature + n_patterns;
-            pattern->prefix = NULL;
-            pattern->mask = NULL;
-            pattern->relevance = 0;
-            pattern--;
+            /* Reserve both the next pattern and its terminator. */
+            if (n_patterns + 1 >= pattern_slots) {
+                gsize slots = pattern_slots ? 2 * pattern_slots : 2;
+                GdkPixbufModulePattern* grown = g_try_renew(GdkPixbufModulePattern, module->info->signature, slots);
+                if (!grown) {
+                    g_warning("Cannot grow loader signature in '%s'", filename);
+                    have_error = TRUE;
+                    goto next_line;
+                }
+                module->info->signature = grown;
+                pattern_slots = slots;
+            }
+            GdkPixbufModulePattern* pattern = &module->info->signature[n_patterns++];
+            pattern[1] = (GdkPixbufModulePattern){0};
             pattern->mask = NULL;
             pattern->prefix = scan_string(&p);
             if (!pattern->prefix)
