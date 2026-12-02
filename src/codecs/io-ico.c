@@ -34,7 +34,7 @@ Known bugs:
 */
 
 #include "config.h"
-#include <limits.h>
+#include <stdlib.h>
 #include <string.h>
 #include <errno.h>
 #include "gdk-pixbuf-io.h"
@@ -53,13 +53,9 @@ struct headerpair {
 };
 
 /* Score the various parts of the icon */
-struct ico_direntry_data {
-    gint ImageScore;
-    gint width;
-    gint height;
-    guint DIBoffset;
-    gint x_hot;
-    gint y_hot;
+struct ico_candidate {
+    gint score;
+    gint index;
 };
 
 struct ico_progressive_state {
@@ -91,7 +87,9 @@ struct ico_progressive_state {
     gint y_hot;
 
     struct headerpair Header; /* Decoded (BE->CPU) header */
-    GList* entries;
+    struct ico_candidate* entries;
+    gint n_entries;
+    gint candidate;
     guint DIBoffset;
 
     GdkPixbuf* pixbuf; /* Our "target" */
@@ -109,7 +107,7 @@ static void context_free(struct ico_progressive_state* context) {
     g_free(context->LineBuf);
     context->LineBuf = NULL;
     g_free(context->HeaderBuf);
-    g_list_free_full(context->entries, g_free);
+    g_free(context->entries);
     if (context->pixbuf)
         g_object_unref(context->pixbuf);
 
@@ -117,15 +115,34 @@ static void context_free(struct ico_progressive_state* context) {
 }
 
 static gint compare_direntry_scores(gconstpointer a, gconstpointer b) {
-    const struct ico_direntry_data* ia = a;
-    const struct ico_direntry_data* ib = b;
+    const struct ico_candidate* ia = a;
+    const struct ico_candidate* ib = b;
 
-    /* Backwards, so largest first */
-    if (ib->ImageScore < ia->ImageScore)
-        return -1;
-    else if (ib->ImageScore > ia->ImageScore)
-        return 1;
-    return 0;
+    /* Scores are bounded by 256 * 256 * 32. Later entries win ties. */
+    return ia->score != ib->score ? ib->score - ia->score : ib->index - ia->index;
+}
+
+static gboolean rank_entries(struct ico_progressive_state* state, const guchar* directory, gint count, GError** error) {
+    state->entries = g_try_new(struct ico_candidate, count);
+    if (!state->entries && count != 0) {
+        g_set_error_literal(error, GDK_PIXBUF_ERROR, GDK_PIXBUF_ERROR_INSUFFICIENT_MEMORY,
+                            "Not enough memory to load icon");
+        return FALSE;
+    }
+    for (gint i = 0; i < count; i++, directory += 16) {
+        gint width = directory[0] ? directory[0] : 256;
+        gint height = directory[1] ? directory[1] : 256;
+        gint colors = directory[2];
+        gint depth = colors == 0 ? 32 : colors <= 2 ? 1 : colors <= 16 ? 4 : 8;
+
+        /* Only entries before an unrepresentable header offset are eligible. */
+        if (read_le32(directory + 12) > G_MAXINT - INFOHEADER_SIZE)
+            break;
+        state->entries[state->n_entries++] = (struct ico_candidate){width * height * depth, i};
+    }
+    if (state->n_entries > 1)
+        qsort(state->entries, state->n_entries, sizeof(*state->entries), compare_direntry_scores);
+    return TRUE;
 }
 
 static void DecodeHeader(guchar* Data, gint Bytes, struct ico_progressive_state* State, GError** error) {
@@ -133,15 +150,12 @@ static void DecodeHeader(guchar* Data, gint Bytes, struct ico_progressive_state*
        in an .ICO. As a simple heuristic, we select the image which is the largest
        in pixels.
      */
-    struct ico_direntry_data* entry;
+    const guchar* entry;
+    gint width, height;
     gint IconCount = 0; /* The number of icon-versions in the file */
     guchar* BIH;        /* The DIB for the used icon */
-    guchar* Ptr;
-    gint I;
-    guint16 imgtype; /* 1 = icon, 2 = cursor */
+    guint16 imgtype;    /* 1 = icon, 2 = cursor */
     guint32 n_colors;
-    GList* l;
-    gboolean got_broken_header = FALSE;
 
     /* Step 1: The ICO header */
 
@@ -181,66 +195,13 @@ static void DecodeHeader(guchar* Data, gint Bytes, struct ico_progressive_state*
         return;
     }
 
-    /* Now iterate through the ICONDIRENTRY structures, and sort them by
-     * which one we think is "best" (essentially the largest) */
-    g_list_free_full(State->entries, g_free);
-    State->entries = 0;
-    Ptr = Data + 6;
-    for (I = 0; I < IconCount; I++) {
-        int width;
-        int height;
-        int depth;
-        int x_hot;
-        int y_hot;
-        guint data_offset;
+    if (!State->entries && !rank_entries(State, Data + 6, IconCount, error))
+        return;
 
-        width = Ptr[0];
-        height = Ptr[1];
-        depth = Ptr[2];
-        x_hot = (Ptr[5] << 8) + Ptr[4];
-        y_hot = (Ptr[7] << 8) + Ptr[6];
-        data_offset = read_le32(&Ptr[12]);
-
-        if (depth == 0)
-            depth = 32;
-        else if (depth <= 2)
-            depth = 1;
-        else if (depth <= 16)
-            depth = 4;
-        else if (depth <= 256)
-            depth = 8;
-
-        /* We check whether the HeaderSize (int) would overflow */
-        if (data_offset > INT_MAX - INFOHEADER_SIZE) {
-            got_broken_header = TRUE;
-            continue;
-        }
-
-        entry = g_new0(struct ico_direntry_data, 1);
-        entry->width = width ? width : 256;
-        entry->height = height ? height : 256;
-        entry->ImageScore = entry->width * entry->height * depth;
-        entry->x_hot = x_hot;
-        entry->y_hot = y_hot;
-        entry->DIBoffset = data_offset;
-        State->entries = g_list_insert_sorted(State->entries, entry, compare_direntry_scores);
-        Ptr += 16;
-    }
-
-    /* Now go through and find one we can parse */
-    entry = NULL;
-    for (l = State->entries; l != NULL; l = g_list_next(l)) {
-        entry = l->data;
-
-        /* Avoid invoking undefined behavior in the State->HeaderSize calculation below */
-        if (entry->DIBoffset > G_MAXINT - INFOHEADER_SIZE) {
-            g_set_error(error, GDK_PIXBUF_ERROR, GDK_PIXBUF_ERROR_CORRUPT_IMAGE, "Invalid header in icon (%s)",
-                        "header size");
-            return;
-        }
-
-        /* We know how many bytes are in the "header" part. */
-        State->HeaderSize = entry->DIBoffset + INFOHEADER_SIZE;
+    for (; State->candidate < State->n_entries; State->candidate++) {
+        entry = Data + 6 + State->entries[State->candidate].index * 16;
+        State->DIBoffset = read_le32(entry + 12);
+        State->HeaderSize = State->DIBoffset + INFOHEADER_SIZE;
 
         if (State->HeaderSize > State->BytesInHeaderBuf) {
             guchar* tmp = g_try_realloc(State->HeaderBuf, State->HeaderSize);
@@ -255,7 +216,7 @@ static void DecodeHeader(guchar* Data, gint Bytes, struct ico_progressive_state*
         if (Bytes < State->HeaderSize)
             return;
 
-        BIH = Data + entry->DIBoffset;
+        BIH = Data + State->DIBoffset;
 
         /* A compressed icon, try the next one */
         if ((BIH[16] != 0) || (BIH[17] != 0) || (BIH[18] != 0) || (BIH[19] != 0)) {
@@ -268,16 +229,18 @@ static void DecodeHeader(guchar* Data, gint Bytes, struct ico_progressive_state*
     }
 
     /* No valid icon found, because all are compressed? */
-    if (l == NULL) {
-        g_set_error_literal(error, GDK_PIXBUF_ERROR, GDK_PIXBUF_ERROR_CORRUPT_IMAGE,
-                            got_broken_header ? "Invalid header in icon" : "Compressed icons are not supported");
+    if (State->candidate == State->n_entries) {
+        g_set_error_literal(
+            error, GDK_PIXBUF_ERROR, GDK_PIXBUF_ERROR_CORRUPT_IMAGE,
+            State->n_entries != IconCount ? "Invalid header in icon" : "Compressed icons are not supported");
         return;
     }
 
     /* This is the one we're going with */
-    State->DIBoffset = entry->DIBoffset;
-    State->x_hot = entry->x_hot;
-    State->y_hot = entry->y_hot;
+    width = entry[0] ? entry[0] : 256;
+    height = entry[1] ? entry[1] : 256;
+    State->x_hot = (entry[5] << 8) + entry[4];
+    State->y_hot = (entry[7] << 8) + entry[6];
 
     /* Add the palette to the headersize */
 
@@ -295,13 +258,12 @@ static void DecodeHeader(guchar* Data, gint Bytes, struct ico_progressive_state*
         State->Header.height = -State->Header.height;
         State->Header.Negative = 1;
     }
-    if ((State->Header.width != entry->width && State->Header.width != -entry->width) ||
-        State->Header.height != entry->height) {
+    if ((State->Header.width != width && State->Header.width != -width) || State->Header.height != height) {
         g_set_error(error, GDK_PIXBUF_ERROR, GDK_PIXBUF_ERROR_CORRUPT_IMAGE, "Invalid header in icon (%s)",
                     "image size");
         return;
     }
-    State->Header.width = entry->width;
+    State->Header.width = width;
 
     State->Header.depth = (BIH[15] << 8) + (BIH[14]);
     State->Type = State->Header.depth;
@@ -399,6 +361,8 @@ static void DecodeHeader(guchar* Data, gint Bytes, struct ico_progressive_state*
             gdk_pixbuf_set_option(State->pixbuf, "y_hot", hot);
         }
 
+        g_clear_pointer(&State->entries, g_free);
+
         /* Notify the client that we are ready to go */
         (*State->prepared_func)(State->pixbuf, NULL, State->user_data);
     }
@@ -427,7 +391,7 @@ static gpointer gdk_pixbuf__ico_image_begin_load(GdkPixbufModuleSizeFunc size_fu
     context->updated_func = updated_func;
     context->user_data = user_data;
 
-    context->HeaderSize = 54;
+    context->HeaderSize = 6;
     context->HeaderBuf = g_try_malloc(14 + INFOHEADER_SIZE + 4 * 256 + 512);
     if (!context->HeaderBuf) {
         g_free(context);
@@ -765,7 +729,7 @@ static gboolean gdk_pixbuf__ico_image_load_increment(gpointer data, const guchar
             }
         }
 
-        if (context->HeaderDone >= 6 && context->pixbuf == NULL) {
+        if (context->HeaderDone >= context->HeaderSize && context->pixbuf == NULL) {
             GError* decode_err = NULL;
             DecodeHeader(context->HeaderBuf, context->HeaderDone, context, &decode_err);
             if (context->LineBuf != NULL && context->LineWidth == 0)
