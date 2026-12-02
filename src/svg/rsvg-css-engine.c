@@ -9,7 +9,6 @@
 #include "rsvg-styles.h"
 #include "rsvg-css.h"
 
-#include <liblexa/css.h>
 #include <string.h>
 
 /* Keep the engine layout reachable through exported helper types unchanged. */
@@ -158,6 +157,41 @@ gboolean rsvg_css_engine_set_user_stylesheet(RsvgCssEngine* engine, const char* 
     return FALSE;
 }
 
+/* emit_rule limits stored selector keys to RSVG_MAX_CSS_SELECTOR_LENGTH bytes.
+   Build from the suffix so an oversized tag prefix cannot hide a shorter match. */
+static void collect_target(StyleMatches* matches,
+                           const char* tag,
+                           size_t tag_len,
+                           const char* klass,
+                           size_t class_len,
+                           const char* id,
+                           size_t id_len) {
+    char key[RSVG_MAX_CSS_SELECTOR_LENGTH + 1];
+    char* p = key + sizeof(key) - 1;
+    guint specificity = klass ? (id ? 6 : 2) : 4;
+    *p = '\0';
+    if (id) {
+        if (id_len >= (size_t)(p - key))
+            return;
+        p -= id_len;
+        memcpy(p, id, id_len);
+        *--p = '#';
+    }
+    if (klass) {
+        if (class_len >= (size_t)(p - key))
+            return;
+        p -= class_len;
+        memcpy(p, klass, class_len);
+        *--p = '.';
+    }
+    collect_styles(matches, p, specificity);
+    if (tag && tag_len <= (size_t)(p - key)) {
+        p -= tag_len;
+        memcpy(p, tag, tag_len);
+        collect_styles(matches, p, specificity + 1);
+    }
+}
+
 void rsvg_css_engine_apply_styles(RsvgCssEngine* engine,
                                   RsvgNode* node,
                                   RsvgState* state,
@@ -165,17 +199,16 @@ void rsvg_css_engine_apply_styles(RsvgCssEngine* engine,
                                   const char* klass,
                                   const char* id,
                                   RsvgPropertyBag* atts) {
-    size_t i = 0;
-    size_t j = 0;
-    char* target = NULL;
-    GString* klazz_list = NULL;
     StyleMatches matches = {.engine = engine};
 
     if (engine == NULL)
         return;
 
-    gboolean tag_unambiguous = tag != NULL && lxa_css_selector_key_names_unambiguous(
-                                                  (lxa_span_t){(const uint8_t*)tag, strlen(tag)}, (lxa_span_t){0});
+    /* A tag must not introduce a class, id or universal selector into a key. */
+    size_t tag_len = tag ? strcspn(tag, ".#*") : 0;
+    if (tag && (tag[tag_len] || tag_len > RSVG_MAX_CSS_SELECTOR_LENGTH))
+        tag = NULL;
+    size_t id_len = id ? strlen(id) : 0;
 
     if (atts != NULL && rsvg_property_bag_size(atts) > 0)
         rsvg_parse_style_pairs(engine->ctx, state, atts);
@@ -184,58 +217,27 @@ void rsvg_css_engine_apply_styles(RsvgCssEngine* engine,
     collect_styles(&matches, "*", 0);
 
     /* tag */
-    if (tag_unambiguous)
+    if (tag)
         collect_styles(&matches, tag, 1);
 
-    if (klass != NULL) {
-        i = strlen(klass);
-        while (j < i) {
-            klazz_list = g_string_new(".");
-
-            while (j < i && g_ascii_isspace(klass[j]))
-                j++;
-
-            while (j < i && !g_ascii_isspace(klass[j]))
-                g_string_append_c(klazz_list, klass[j++]);
-
-            if (klazz_list->len != 1 &&
-                lxa_css_selector_key_names_unambiguous(
-                    (lxa_span_t){0}, (lxa_span_t){(const uint8_t*)klazz_list->str + 1, klazz_list->len - 1})) {
-                collect_styles(&matches, klazz_list->str, 2);
-                if (tag_unambiguous) {
-                    target = g_strdup_printf("%s%s", tag, klazz_list->str);
-                    collect_styles(&matches, target, 3);
-                    g_free(target);
-                }
-                if (id != NULL) {
-                    target = g_strdup_printf("%s#%s", klazz_list->str, id);
-                    collect_styles(&matches, target, 6);
-                    g_free(target);
-                }
-                if (tag_unambiguous && id != NULL) {
-                    target = g_strdup_printf("%s%s#%s", tag, klazz_list->str, id);
-                    collect_styles(&matches, target, 7);
-                    g_free(target);
-                }
-            }
-
-            g_string_free(klazz_list, TRUE);
+    for (const char* p = klass; p && *p;) {
+        while (g_ascii_isspace(*p))
+            ++p;
+        const char* start = p;
+        gboolean unambiguous = TRUE;
+        while (*p && !g_ascii_isspace(*p)) {
+            if (*p++ == '#')
+                unambiguous = FALSE;
         }
+        if (start == p || !unambiguous)
+            continue;
+        size_t len = (size_t)(p - start);
+        collect_target(&matches, tag, tag_len, start, len, NULL, 0);
+        if (id)
+            collect_target(&matches, tag, tag_len, start, len, id, id_len);
     }
-
-    /* #id */
-    if (id != NULL) {
-        target = g_strdup_printf("#%s", id);
-        collect_styles(&matches, target, 4);
-        g_free(target);
-    }
-
-    /* tag#id */
-    if (tag_unambiguous && id != NULL) {
-        target = g_strdup_printf("%s#%s", tag, id);
-        collect_styles(&matches, target, 5);
-        g_free(target);
-    }
+    if (id)
+        collect_target(&matches, tag, tag_len, NULL, 0, id, id_len);
 
     if (matches.values) {
         g_array_sort(matches.values, compare_styles);
