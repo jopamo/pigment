@@ -359,7 +359,9 @@ static gboolean parse_sheet(ParseSession* session, const char* source, size_t le
     lxa_css_byte_stream_t* stream = NULL;
     lxa_css_tokens_t* tokens = NULL;
     lxa_css_blocks_t* blocks = NULL;
+    lxa_span_t bytes = {(const uint8_t*)source, length};
     size_t consumed;
+    gboolean scanned;
     gboolean ok = FALSE;
     if (length > RSVG_MAX_CSS_SIZE || length > G_MAXSSIZE ||
         (length && (source == NULL || !g_utf8_validate(source, length, NULL))))
@@ -368,16 +370,15 @@ static gboolean parse_sheet(ParseSession* session, const char* source, size_t le
         return FALSE;
     if (lxa_css_byte_stream_create_budget(&allocator, &session->budget, &stream) != LXA_CSS_SCAN_OK)
         goto tokens_done;
-    if (lxa_css_byte_stream_feed(stream, (lxa_span_t){(const uint8_t*)source, length}, &consumed) != LXA_CSS_SCAN_OK ||
-        consumed != length || lxa_css_byte_stream_finish(stream, tokens) != LXA_CSS_SCAN_OK)
-        goto stream_done;
-    if (lxa_css_blocks_create(&allocator, &session->budget, &blocks) != LXA_OK)
-        goto stream_done;
-    if (lxa_css_blocks_build(blocks, tokens) == LXA_OK)
-        ok = walk(session, tokens, blocks, (lxa_span_t){(const uint8_t*)source, length}, depth, &allocator);
-    lxa_css_blocks_destroy(blocks);
-stream_done:
+    scanned = lxa_css_byte_stream_feed(stream, bytes, &consumed) == LXA_CSS_SCAN_OK && consumed == length &&
+              lxa_css_byte_stream_finish(stream, tokens) == LXA_CSS_SCAN_OK;
+    /* Tokens own their cooked values. Do not hold the scalar buffer through nested imports. */
     lxa_css_byte_stream_destroy(stream);
+    if (!scanned || lxa_css_blocks_create(&allocator, &session->budget, &blocks) != LXA_OK)
+        goto tokens_done;
+    if (lxa_css_blocks_build(blocks, tokens) == LXA_OK)
+        ok = walk(session, tokens, blocks, bytes, depth, &allocator);
+    lxa_css_blocks_destroy(blocks);
 tokens_done:
     lxa_css_tokens_destroy(tokens);
     return ok;
