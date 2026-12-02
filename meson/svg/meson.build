@@ -47,6 +47,7 @@ configure_file(
 
 config_inc = include_directories('.')
 
+css_scan_dep = dependency('liblexa2', version: '>=0.2.0', required: true, allow_fallback: false)
 css_dep = dependency('liblexa', version: '>=0.1.0', required: true, allow_fallback: false)
 
 incdir = join_paths(get_option('includedir'), 'librsvg-2.0', 'librsvg')
