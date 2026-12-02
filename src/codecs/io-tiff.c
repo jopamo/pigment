@@ -509,9 +509,9 @@ static gboolean gdk_pixbuf__tiff_image_load_increment(gpointer data, const gucha
 
 typedef struct {
     gchar* buffer;
-    gsize allocated;
     gsize used;
     gsize pos;
+    gboolean write_failed;
 } TiffSaveContext;
 
 static tsize_t tiff_save_read(thandle_t handle, tdata_t buf, tsize_t size) {
@@ -522,29 +522,31 @@ static tsize_t tiff_save_write(thandle_t handle, tdata_t buf, tsize_t size) {
     TiffSaveContext* context = (TiffSaveContext*)handle;
     gsize end;
 
-    if (size < 0 || !g_size_checked_add(&end, context->pos, (gsize)size))
+    if (context->write_failed)
         return (tsize_t)-1;
+    if (size == 0)
+        return 0;
+    if (size < 0 || !g_size_checked_add(&end, context->pos, (gsize)size))
+        goto failed;
 
-    /* Modify buffer length */
-    if (end > context->used)
-        context->used = end;
-
-    /* Realloc */
-    if (context->used > context->allocated) {
-        gchar* new_buffer = g_try_realloc(context->buffer, context->used);
+    if (end > context->used) {
+        gchar* new_buffer = g_try_realloc(context->buffer, end);
         if (new_buffer == NULL)
-            return (tsize_t)-1;
+            goto failed;
         context->buffer = new_buffer;
-        context->allocated = context->used;
+        /* A forward seek leaves a hole, as in a file. */
+        if (context->pos > context->used)
+            memset(new_buffer + context->used, 0, context->pos - context->used);
     }
 
-    /* Now copy the data */
     memcpy(context->buffer + context->pos, buf, size);
-
-    /* Update pos */
+    context->used = MAX(context->used, end);
     context->pos = end;
-
     return size;
+
+failed:
+    context->write_failed = TRUE;
+    return (tsize_t)-1;
 }
 
 static toff_t tiff_save_seek(thandle_t handle, toff_t offset, int whence) {
@@ -583,9 +585,9 @@ static TiffSaveContext* create_save_context(void) {
 
     context = g_new(TiffSaveContext, 1);
     context->buffer = NULL;
-    context->allocated = 0;
     context->used = 0;
     context->pos = 0;
+    context->write_failed = FALSE;
 
     return context;
 }
@@ -872,6 +874,11 @@ static gboolean gdk_pixbuf__tiff_image_save_to_callback(GdkPixbufSaveFunc save_f
 
     TIFFClose(tiff);
     tiff = NULL;
+    if (context->write_failed) {
+        g_set_error_literal(error, GDK_PIXBUF_ERROR, GDK_PIXBUF_ERROR_FAILED, "Failed to write TIFF data");
+        retval = FALSE;
+        goto cleanup;
+    }
 
     /* Now call the callback */
     retval = save_func(context->buffer, context->used, error, user_data);
