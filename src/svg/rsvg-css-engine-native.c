@@ -28,12 +28,9 @@ typedef struct {
 
 static gboolean parse_sheet(ParseSession* session, const char* source, size_t length, unsigned depth);
 
-static gboolean at_name(lxa_css_tokens_t* tokens, size_t index, const char* word) {
-    lxa_css_token_t token;
-    lxa_span_t text;
+static gboolean keyword(lxa_span_t text, const char* word) {
     size_t length = strlen(word);
-    if (lxa_css_tokens_get(tokens, index, &token, &text) != LXA_OK || token.kind != LXA_CSS_AT_KEYWORD ||
-        text.length != length)
+    if (text.length != length)
         return FALSE;
     for (size_t i = 0; i < length; i++) {
         uint8_t c = text.data[i];
@@ -43,13 +40,70 @@ static gboolean at_name(lxa_css_tokens_t* tokens, size_t index, const char* word
     return TRUE;
 }
 
+static gboolean at_name(lxa_css_tokens_t* tokens, size_t index, const char* word) {
+    lxa_css_token_t token;
+    lxa_span_t text;
+    return lxa_css_tokens_get(tokens, index, &token, &text) == LXA_OK && token.kind == LXA_CSS_AT_KEYWORD &&
+           keyword(text, word);
+}
+
+/* Match [only|not] type per top-level group. Unsupported terms invalidate
+ * that group, not its neighbours. Visit the whole range even after a match
+ * so a resource failure in a later group still rejects the stylesheet. */
+static gboolean screen_media(ParseSession* session,
+                             lxa_css_tokens_t* tokens,
+                             lxa_css_blocks_t* blocks,
+                             size_t at,
+                             size_t after,
+                             gboolean* applies) {
+    enum { START, NEED_TYPE, MATCH, MISS, INVALID } state = START;
+    gboolean negated = FALSE;
+    *applies = at == after; /* No media qualifier. An empty list member is different. */
+    while (at < after) {
+        lxa_css_token_t token;
+        lxa_span_t text;
+        if (lxa_budget_charge(&session->budget, LXA_BUDGET_WORK, 1, NULL) != LXA_OK ||
+            lxa_css_tokens_get(tokens, at, &token, &text) != LXA_OK)
+            return FALSE;
+        if (token.kind == LXA_CSS_COMMA) {
+            *applies |= state == MATCH;
+            state = START;
+            negated = FALSE;
+            at++;
+            continue;
+        }
+        lxa_css_component_range_t part;
+        if (lxa_css_blocks_next(blocks, at, &part) != LXA_OK || part.after <= at || part.after > after)
+            return FALSE;
+        at = part.after;
+        if (state == INVALID)
+            continue;
+        if (lxa_budget_charge(&session->budget, LXA_BUDGET_WORK, 1, NULL) != LXA_OK)
+            return FALSE;
+        if (token.kind == LXA_CSS_WHITESPACE)
+            continue;
+        if (token.kind != LXA_CSS_IDENT || state == MATCH || state == MISS)
+            state = INVALID;
+        else if (keyword(text, "not") || keyword(text, "only")) {
+            negated = keyword(text, "not");
+            state = state == START ? NEED_TYPE : INVALID;
+        }
+        else if (keyword(text, "and") || keyword(text, "or"))
+            state = INVALID;
+        else
+            state = ((keyword(text, "screen") || keyword(text, "all")) != negated) ? MATCH : MISS;
+    }
+    *applies |= state == MATCH;
+    return TRUE;
+}
+
 static gboolean import_sheet(ParseSession* session,
                              lxa_css_tokens_t* tokens,
                              lxa_css_blocks_t* blocks,
                              const lxa_css_rule_t* rule,
                              unsigned depth) {
     lxa_css_import_t event;
-    lxa_css_media_t media;
+    gboolean applies;
     char *uri, *data, *mime = NULL;
     gsize size = 0;
     gboolean ok;
@@ -57,9 +111,9 @@ static gboolean import_sheet(ParseSession* session,
         return FALSE;
     if (event.syntax != LXA_CSS_SYNTAX_SUPPORTED)
         return TRUE;
-    if (lxa_css_media_screen(tokens, blocks, event.media_first, event.media_after, &media) != LXA_OK)
+    if (!screen_media(session, tokens, blocks, event.media_first, event.media_after, &applies))
         return FALSE;
-    if (!media.applies)
+    if (!applies)
         return TRUE;
     if (depth >= RSVG_MAX_CSS_IMPORT_DEPTH)
         return FALSE;
@@ -309,7 +363,7 @@ static gboolean walk(ParseSession* session,
         lxa_css_rule_t rule;
         lxa_css_token_t token;
         lxa_span_t text;
-        lxa_css_media_t media;
+        gboolean applies;
         if (frame->at >= frame->after) {
             level--;
             continue;
@@ -334,9 +388,9 @@ static gboolean walk(ParseSession* session,
             }
             else if (rule.has_block && at_name(tokens, rule.name, "media")) {
                 past_imports = TRUE;
-                if (lxa_css_media_screen(tokens, blocks, rule.prelude_first, rule.prelude_after, &media) != LXA_OK)
+                if (!screen_media(session, tokens, blocks, rule.prelude_first, rule.prelude_after, &applies))
                     return FALSE;
-                if (media.applies) {
+                if (applies) {
                     if (level == RSVG_MAX_CSS_MEDIA_DEPTH)
                         return FALSE;
                     frames[level++] = (RuleFrame){rule.block_open + 1, rule.block_after};
