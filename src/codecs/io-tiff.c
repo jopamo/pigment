@@ -145,7 +145,8 @@ static GdkPixbuf* tiff_image_parse(TIFF* tiff, TiffContext* context, GError** er
             return NULL;
     }
 
-    pixels = g_try_malloc(bytes);
+    /* The progressive loader exposes this buffer before the first update. */
+    pixels = context ? g_try_malloc0(bytes) : g_try_malloc(bytes);
 
     if (!pixels) {
         g_set_error_literal(error, GDK_PIXBUF_ERROR, GDK_PIXBUF_ERROR_INSUFFICIENT_MEMORY,
@@ -243,29 +244,29 @@ static GdkPixbuf* tiff_image_parse(TIFF* tiff, TiffContext* context, GError** er
         (*context->prepared_func)(pixbuf, NULL, context->user_data);
 
     {
-        uint32_t* pixels32;
-        gsize row_bytes = (gsize)width * 4;
+        uint32_t* raster = (uint32_t*)pixels;
+        g_autofree uint32_t* scratch = NULL;
 
-        pixels32 = g_try_new(uint32_t, (gsize)width*(gsize)height);
-        if (pixels32 == NULL) {
-            g_set_error_literal(error, GDK_PIXBUF_ERROR, GDK_PIXBUF_ERROR_INSUFFICIENT_MEMORY,
-                                "Insufficient memory to open TIFF file");
-            g_object_unref(pixbuf);
-            return NULL;
+        if (context) {
+            /* Don't modify the published pixels until the whole decode succeeds. */
+            scratch = g_try_new(uint32_t, (gsize)width* height);
+            if (!scratch) {
+                g_set_error_literal(error, GDK_PIXBUF_ERROR, GDK_PIXBUF_ERROR_INSUFFICIENT_MEMORY,
+                                    "Insufficient memory to open TIFF file");
+                g_object_unref(pixbuf);
+                return NULL;
+            }
+            raster = scratch;
         }
-        if (!TIFFReadRGBAImageOriented(tiff, width, height, pixels32, ORIENTATION_TOPLEFT, 1)) {
-            g_free(pixels32);
+        if (!TIFFReadRGBAImageOriented(tiff, width, height, raster, ORIENTATION_TOPLEFT, 1)) {
             g_set_error_literal(error, GDK_PIXBUF_ERROR, GDK_PIXBUF_ERROR_FAILED,
                                 "Failed to load RGB data from TIFF file");
             g_object_unref(pixbuf);
             return NULL;
         }
 
-        for (gint y = 0; y < height; y++) {
-            memcpy(pixels + y * rowstride, pixels32 + (gsize)y * (gsize)width, row_bytes);
-        }
-
-        g_free(pixels32);
+        if (scratch)
+            memcpy(pixels, scratch, bytes);
     }
 
     /* Flag multi-page documents, because this loader only handles the
