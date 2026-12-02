@@ -867,11 +867,29 @@ static gboolean gdk_pixbuf__tiff_image_save_to_callback(GdkPixbufSaveFunc save_f
         g_free(rows);
     }
     else {
-        guchar* pixels = gdk_pixbuf_get_pixels(pixbuf);
+        const guchar* pixels = gdk_pixbuf_read_pixels(pixbuf);
+        gsize row_bytes = (gsize)width * gdk_pixbuf_get_n_channels(pixbuf);
+        guchar* row;
+
+        if (row_bytes > (gsize)rowstride || TIFFScanlineSize64(tiff) != row_bytes) {
+            g_set_error_literal(error, GDK_PIXBUF_ERROR, GDK_PIXBUF_ERROR_FAILED, "Unexpected TIFF scanline size");
+            retval = FALSE;
+            goto cleanup;
+        }
+        row = g_try_malloc(row_bytes);
+        if (!row) {
+            g_set_error_literal(error, GDK_PIXBUF_ERROR, GDK_PIXBUF_ERROR_INSUFFICIENT_MEMORY,
+                                "Insufficient memory for TIFF scanlines");
+            retval = FALSE;
+            goto cleanup;
+        }
+        /* Give the encoder writable pixels without exposing the source or its padding. */
         for (y = 0; y < height; y++) {
-            if (TIFFWriteScanline(tiff, pixels + (gsize)y * rowstride, y, 0) == -1)
+            memcpy(row, pixels + (gsize)y * rowstride, row_bytes);
+            if (TIFFWriteScanline(tiff, row, y, 0) == -1)
                 break;
         }
+        g_free(row);
     }
 
     /* TIFFClose has no return value; check pending strip and directory writes first. */
