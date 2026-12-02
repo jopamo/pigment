@@ -98,6 +98,23 @@ static inline gboolean _gdk_pixbuf_offset_extent_valid(int offset, int extent, i
     return offset >= 0 && extent >= 0 && offset <= limit && extent <= limit - offset;
 }
 
+/* Plan an append without wrapping the required length or the growth hint. */
+static inline gboolean _gdk_pixbuf_save_buffer_sizes(gsize len,
+                                                     gsize capacity,
+                                                     gsize count,
+                                                     gsize* required,
+                                                     gsize* next_capacity) {
+    if (!g_size_checked_add(required, len, count))
+        return FALSE;
+    if (*required <= capacity)
+        *next_capacity = capacity;
+    else if (capacity <= G_MAXSIZE / 2)
+        *next_capacity = MAX(*required, capacity * 2);
+    else
+        *next_capacity = *required;
+    return TRUE;
+}
+
 static inline gboolean _gdk_pixbuf_pixel_data_size(int width,
                                                    int height,
                                                    int rowstride,

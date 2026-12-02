@@ -2424,22 +2424,25 @@ struct SaveToBufferData {
 static gboolean save_to_buffer_callback(const gchar* data, gsize count, GError** error, gpointer user_data) {
     struct SaveToBufferData* sdata = user_data;
     gchar* new_buffer;
-    gsize new_max;
+    gsize required, new_max;
 
-    if (sdata->len + count > sdata->max) {
-        new_max = MAX(sdata->max * 2, sdata->len + count);
+    if (!_gdk_pixbuf_save_buffer_sizes(sdata->len, sdata->max, count, &required, &new_max))
+        goto insufficient_memory;
+    if (new_max != sdata->max) {
         new_buffer = g_try_realloc(sdata->buffer, new_max);
-        if (!new_buffer) {
-            g_set_error_literal(error, GDK_PIXBUF_ERROR, GDK_PIXBUF_ERROR_INSUFFICIENT_MEMORY,
-                                "Insufficient memory to save image into a buffer");
-            return FALSE;
-        }
+        if (!new_buffer)
+            goto insufficient_memory;
         sdata->buffer = new_buffer;
         sdata->max = new_max;
     }
     memcpy(sdata->buffer + sdata->len, data, count);
-    sdata->len += count;
+    sdata->len = required;
     return TRUE;
+
+insufficient_memory:
+    g_set_error_literal(error, GDK_PIXBUF_ERROR, GDK_PIXBUF_ERROR_INSUFFICIENT_MEMORY,
+                        "Insufficient memory to save image into a buffer");
+    return FALSE;
 }
 
 /**
