@@ -181,16 +181,6 @@ static void DecodeHeader(guchar* Data, gint Bytes, struct ico_progressive_state*
 
     State->HeaderSize = 6 + IconCount * 16;
 
-    if (State->HeaderSize > State->BytesInHeaderBuf) {
-        guchar* tmp = g_try_realloc(State->HeaderBuf, State->HeaderSize);
-        if (!tmp) {
-            g_set_error_literal(error, GDK_PIXBUF_ERROR, GDK_PIXBUF_ERROR_INSUFFICIENT_MEMORY,
-                                "Not enough memory to load icon");
-            return;
-        }
-        State->HeaderBuf = tmp;
-        State->BytesInHeaderBuf = State->HeaderSize;
-    }
     if (Bytes < State->HeaderSize) {
         return;
     }
@@ -203,16 +193,6 @@ static void DecodeHeader(guchar* Data, gint Bytes, struct ico_progressive_state*
         State->DIBoffset = read_le32(entry + 12);
         State->HeaderSize = State->DIBoffset + INFOHEADER_SIZE;
 
-        if (State->HeaderSize > State->BytesInHeaderBuf) {
-            guchar* tmp = g_try_realloc(State->HeaderBuf, State->HeaderSize);
-            if (!tmp) {
-                g_set_error_literal(error, GDK_PIXBUF_ERROR, GDK_PIXBUF_ERROR_INSUFFICIENT_MEMORY,
-                                    "Not enough memory to load icon");
-                return;
-            }
-            State->HeaderBuf = tmp;
-            State->BytesInHeaderBuf = State->HeaderSize;
-        }
         if (Bytes < State->HeaderSize)
             return;
 
@@ -286,16 +266,6 @@ static void DecodeHeader(guchar* Data, gint Bytes, struct ico_progressive_state*
     }
     State->HeaderSize += n_colors * 4;
 
-    if (State->HeaderSize > State->BytesInHeaderBuf) {
-        guchar* tmp = g_try_realloc(State->HeaderBuf, State->HeaderSize);
-        if (!tmp) {
-            g_set_error_literal(error, GDK_PIXBUF_ERROR, GDK_PIXBUF_ERROR_INSUFFICIENT_MEMORY,
-                                "Not enough memory to load icon");
-            return;
-        }
-        State->HeaderBuf = tmp;
-        State->BytesInHeaderBuf = State->HeaderSize;
-    }
     if (Bytes < State->HeaderSize) {
         return;
     }
@@ -694,10 +664,29 @@ static gboolean gdk_pixbuf__ico_image_load_increment(gpointer data, const guchar
         g_assert(context->LineDone >= 0);
         if (context->HeaderDone < context->HeaderSize) { /* We still
                                     have headerbytes to do */
+            gint needed;
+
             BytesToCopy = context->HeaderSize - context->HeaderDone;
             if (BytesToCopy > size)
                 BytesToCopy = size;
 
+            /* HeaderSize is a position in the input, not an allocation request. */
+            needed = context->HeaderDone + BytesToCopy;
+            if (needed > context->BytesInHeaderBuf) {
+                gint capacity = context->BytesInHeaderBuf;
+                guchar* tmp;
+
+                capacity += MIN(capacity, context->HeaderSize - capacity);
+                capacity = MAX(capacity, needed);
+                tmp = g_try_realloc(context->HeaderBuf, capacity);
+                if (!tmp) {
+                    g_set_error_literal(error, GDK_PIXBUF_ERROR, GDK_PIXBUF_ERROR_INSUFFICIENT_MEMORY,
+                                        "Not enough memory to load icon");
+                    return FALSE;
+                }
+                context->HeaderBuf = tmp;
+                context->BytesInHeaderBuf = capacity;
+            }
             memmove(context->HeaderBuf + context->HeaderDone, buf, BytesToCopy);
 
             size -= BytesToCopy;
