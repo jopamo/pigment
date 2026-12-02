@@ -260,6 +260,27 @@ void gdk_pixbuf_saturate_and_pixelate(const GdkPixbuf* src, GdkPixbuf* dest, gfl
     }
 }
 
+/* Reflect across the main (orientation 5) or opposite (7) diagonal. */
+static GdkPixbuf* transpose_orientation(const GdkPixbuf* src, gboolean opposite) {
+    GdkPixbuf* dest = gdk_pixbuf_new(src->colorspace, src->has_alpha, src->bits_per_sample, src->height, src->width);
+    if (!dest)
+        return NULL;
+
+    const guint8* pixels = gdk_pixbuf_read_pixels(src);
+    guint8* output = gdk_pixbuf_get_pixels(dest);
+    const gsize channels = dest->n_channels;
+    for (int y = 0; y < dest->height; y++) {
+        int sx = opposite ? src->width - 1 - y : y;
+        const guint8* column = pixels + sx * channels;
+        guint8* row = output + (gsize)y * dest->rowstride;
+        for (int x = 0; x < dest->width; x++) {
+            int sy = opposite ? src->height - 1 - x : x;
+            memcpy(row + x * channels, column + (gsize)sy * src->rowstride, channels);
+        }
+    }
+    return dest;
+}
+
 /**
  * gdk_pixbuf_apply_embedded_orientation:
  * @src: a pixbuf with an orientation option
@@ -282,7 +303,6 @@ void gdk_pixbuf_saturate_and_pixelate(const GdkPixbuf* src, GdkPixbuf* dest, gfl
 GdkPixbuf* gdk_pixbuf_apply_embedded_orientation(GdkPixbuf* src) {
     const gchar* orientation_string;
     int transform = 0;
-    GdkPixbuf* temp;
     GdkPixbuf* dest;
 
     g_return_val_if_fail(GDK_IS_PIXBUF(src), NULL);
@@ -314,17 +334,13 @@ GdkPixbuf* gdk_pixbuf_apply_embedded_orientation(GdkPixbuf* src) {
             dest = gdk_pixbuf_flip(src, FALSE);
             break;
         case 5:
-            temp = gdk_pixbuf_rotate_simple(src, GDK_PIXBUF_ROTATE_CLOCKWISE);
-            dest = gdk_pixbuf_flip(temp, TRUE);
-            g_object_unref(temp);
+            dest = transpose_orientation(src, FALSE);
             break;
         case 6:
             dest = gdk_pixbuf_rotate_simple(src, GDK_PIXBUF_ROTATE_CLOCKWISE);
             break;
         case 7:
-            temp = gdk_pixbuf_rotate_simple(src, GDK_PIXBUF_ROTATE_CLOCKWISE);
-            dest = gdk_pixbuf_flip(temp, FALSE);
-            g_object_unref(temp);
+            dest = transpose_orientation(src, TRUE);
             break;
         case 8:
             dest = gdk_pixbuf_rotate_simple(src, GDK_PIXBUF_ROTATE_COUNTERCLOCKWISE);
