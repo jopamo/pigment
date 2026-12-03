@@ -432,8 +432,8 @@ static int gif_get_lzw(GifContext* context) {
             context->animation->first_frame = context->frame;
         context->animation->tail_frame = context->frame;
 
-        /* Notify when have first frame */
-        if (context->animation->first_frame == context->frame) {
+        /* Only progressive readers see the canvas before the first data block. */
+        if (context->file == NULL && context->animation->first_frame == context->frame) {
             GdkPixbuf* pixbuf = gdk_pixbuf_animation_get_static_image(GDK_PIXBUF_ANIMATION(context->animation));
             if (pixbuf == NULL) {
                 g_set_error_literal(context->error, GDK_PIXBUF_ERROR, GDK_PIXBUF_ERROR_INSUFFICIENT_MEMORY,
@@ -449,12 +449,15 @@ static int gif_get_lzw(GifContext* context) {
     int height = MIN(frame->height, context->animation->height - frame->y_offset);
     previous_length = frame->lzw_length;
     retval = gif_read_lzw_blocks(context, width > 0 && height > 0);
-    /* Only completed data blocks can change the prepared canvas. */
-    if (retval != -2 && context->animation->first_frame == context->frame && frame->lzw_length != previous_length) {
+    /* File loads render once, even for an empty first frame. Progressive
+     * readers need an update only when a complete block changed the canvas. */
+    if (retval != -2 && context->animation->first_frame == frame &&
+        (context->file != NULL || frame->lzw_length != previous_length)) {
         GdkPixbuf* pixbuf = gdk_pixbuf_animation_get_static_image(GDK_PIXBUF_ANIMATION(context->animation));
         if (pixbuf == NULL) {
-            g_set_error_literal(context->error, GDK_PIXBUF_ERROR, GDK_PIXBUF_ERROR_INSUFFICIENT_MEMORY,
-                                "Not enough memory to load GIF file");
+            if (context->error == NULL || *context->error == NULL)
+                g_set_error_literal(context->error, GDK_PIXBUF_ERROR, GDK_PIXBUF_ERROR_INSUFFICIENT_MEMORY,
+                                    "Not enough memory to load GIF file");
             return -2;
         }
         (*context->updated_func)(pixbuf, frame->x_offset, frame->y_offset, width, height, context->user_data);
