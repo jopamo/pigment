@@ -8,7 +8,7 @@
 
 #define RSVG_MAX_CSS_AGGREGATE (16u * RSVG_MAX_CSS_SIZE)
 #define RSVG_MAX_CSS_IMPORT_DEPTH 8
-#define RSVG_MAX_CSS_MEDIA_DEPTH 32
+#define RSVG_MAX_CSS_CONDITION_DEPTH 32
 
 typedef struct {
     RsvgCssEngine* engine;
@@ -418,7 +418,7 @@ static gboolean import_sheet(ParseSession* session,
 
 static void selector_term(char* key, size_t* used, size_t* css_bytes, char kind, lxa2_span text) {
     *css_bytes += text.size + (kind != ':');
-    if (*css_bytes > RSVG_MAX_CSS_SELECTOR_LENGTH)
+    if (!key || *css_bytes > RSVG_MAX_CSS_SELECTOR_LENGTH)
         return; /* finish validation before returning a size failure */
     if (*used)
         key[(*used)++] = (char)RSVG_SELECTOR_SEPARATOR;
@@ -492,7 +492,7 @@ static gboolean attribute_key(ParseSession* session,
     *valid = TRUE;
     *cursor = at;
     *css_bytes += width;
-    if (*css_bytes > RSVG_MAX_CSS_SELECTOR_LENGTH)
+    if (!key || *css_bytes > RSVG_MAX_CSS_SELECTOR_LENGTH)
         return TRUE;
     if (*used)
         key[(*used)++] = (char)RSVG_SELECTOR_SEPARATOR;
@@ -621,7 +621,7 @@ static gboolean position_key(ParseSession* session,
             *valid = TRUE;
             *cursor = at;
             *css_bytes += width;
-            if (*css_bytes <= RSVG_MAX_CSS_SELECTOR_LENGTH) {
+            if (key && *css_bytes <= RSVG_MAX_CSS_SELECTOR_LENGTH) {
                 if (*used)
                     key[(*used)++] = (char)RSVG_SELECTOR_SEPARATOR;
                 if (a) {
@@ -761,10 +761,107 @@ static gboolean selector_key(ParseSession* session,
         selector_term(key, &used, &css_bytes, '*', (lxa2_span){0});
     if (css_bytes > RSVG_MAX_CSS_SELECTOR_LENGTH)
         return FALSE;
-    key[used] = 0;
+    if (key)
+        key[used] = 0;
     *cursor = at;
-    *length = used;
+    *length = key ? used : css_bytes; /* validation only for selector() */
     return TRUE;
+}
+
+/* An unsupported selector is a negative feature test, but an error token
+ * invalidates the condition even under `not`. The enclosing function has
+ * a checked closing link: every inner opener has a matching closer, so an
+ * excess closer is necessarily unmatched (including a mismatched kind). */
+static gboolean selector_probe(ParseSession* session, SheetTokens* tokens, size_t at, size_t end, int* result) {
+    size_t cursor = at, length;
+    if (!selector_key(session, tokens, &cursor, end, NULL, &length))
+        return FALSE;
+    *result = length && cursor == end;
+    if (*result)
+        return TRUE;
+    if (!take(&session->work_left, end - at))
+        return FALSE;
+    int balance = 0;
+    for (; at < end; at++) {
+        const SheetToken* t = entry_at(&tokens->entries, at);
+        if (t->kind == LXA2_CSS_BAD_STRING || t->kind == LXA2_CSS_BAD_URL) {
+            *result = -1;
+            break;
+        }
+        if (closer(t->kind) != LXA2_CSS_EOF)
+            balance++;
+        else if (t->kind == LXA2_CSS_RIGHT_PAREN || t->kind == LXA2_CSS_RIGHT_BRACE || t->kind == LXA2_CSS_RIGHT_SQUARE)
+            balance--;
+    }
+    if (balance)
+        *result = -1;
+    return TRUE;
+}
+
+/* A negative result (-1) means malformed or outside the evaluated grammar;
+ * don't turn an unimplemented declaration test into a positive via `not`.
+ * FALSE as a return value is reserved for resource failure. No AST or
+ * selector keys survive the test, and no element is needed to evaluate it. */
+static gboolean selector_condition(ParseSession* session,
+                                   SheetTokens* tokens,
+                                   Blocks* blocks,
+                                   size_t at,
+                                   size_t end,
+                                   unsigned depth,
+                                   int* result) {
+    SheetToken t;
+    lxa2_span text;
+    *result = -1;
+    if (!nonspace(session, tokens, &at, end, &t, &text))
+        return FALSE;
+    gboolean negate = at < end && t.kind == LXA2_CSS_IDENT && keyword(text, "not");
+    if (negate) {
+        at++;
+        if (!nonspace(session, tokens, &at, end, &t, &text))
+            return FALSE;
+    }
+    enum { FIRST, AND, OR } op = FIRST;
+    int value = 0;
+    while (at < end) {
+        gboolean group = t.kind == LXA2_CSS_LEFT_PAREN;
+        if (!group && (t.kind != LXA2_CSS_FUNCTION || !keyword(text, "selector")))
+            return TRUE;
+        Component part;
+        if (!component(session, blocks, at, end, t.kind, &part))
+            return FALSE;
+        if (!part.closed)
+            return TRUE;
+        int item;
+        if (group) {
+            if (depth == RSVG_MAX_CSS_CONDITION_DEPTH ||
+                !selector_condition(session, tokens, blocks, at + 1, part.after - 1, depth + 1, &item))
+                return FALSE;
+        }
+        else if (!selector_probe(session, tokens, at + 1, part.after - 1, &item))
+            return FALSE;
+        if (item < 0)
+            return TRUE;
+        value = op == FIRST ? item : op == AND ? value && item : value || item;
+        at = part.after;
+        if (!nonspace(session, tokens, &at, end, &t, &text))
+            return FALSE;
+        if (at == end) {
+            *result = negate ? !value : value;
+            return TRUE;
+        }
+        if (negate || t.kind != LXA2_CSS_IDENT)
+            return TRUE;
+        if (op != OR && keyword(text, "and"))
+            op = AND;
+        else if (op != AND && keyword(text, "or"))
+            op = OR;
+        else
+            return TRUE;
+        at++;
+        if (!nonspace(session, tokens, &at, end, &t, &text))
+            return FALSE;
+    }
+    return TRUE; /* missing operand */
 }
 
 /* Only top-level braces and at-rule semicolons terminate the prelude. A
@@ -1127,7 +1224,7 @@ done:
 }
 
 static gboolean walk(ParseSession* session, SheetTokens* tokens, Blocks* blocks, lxa2_span source, unsigned depth) {
-    RuleFrame frames[RSVG_MAX_CSS_MEDIA_DEPTH] = {{0, blocks->end}};
+    RuleFrame frames[RSVG_MAX_CSS_CONDITION_DEPTH] = {{0, blocks->end}};
     size_t level = 1;
     gboolean past_imports = FALSE;
     while (level) {
@@ -1153,12 +1250,18 @@ static gboolean walk(ParseSession* session, SheetTokens* tokens, Blocks* blocks,
                 if (!import_sheet(session, tokens, blocks, &rule, depth))
                     return FALSE;
             }
-            else if (rule.body_after && keyword(text, "media")) {
+            else if (rule.body_after && (keyword(text, "media") || keyword(text, "supports"))) {
                 past_imports = TRUE;
-                if (!screen_media(session, tokens, blocks, rule.first, rule.end, &applies))
+                if (keyword(text, "supports")) {
+                    int result;
+                    if (!selector_condition(session, tokens, blocks, rule.first, rule.end, 1, &result))
+                        return FALSE;
+                    applies = result == 1;
+                }
+                else if (!screen_media(session, tokens, blocks, rule.first, rule.end, &applies))
                     return FALSE;
                 if (applies) {
-                    if (level == RSVG_MAX_CSS_MEDIA_DEPTH)
+                    if (level == RSVG_MAX_CSS_CONDITION_DEPTH)
                         return FALSE;
                     frames[level++] = (RuleFrame){rule.end + 1, rule.body_after};
                 }
