@@ -108,8 +108,10 @@ struct _GifContext {
     GdkPixbufModulePreparedFunc prepared_func;
     GdkPixbufModuleUpdatedFunc updated_func;
     gpointer user_data;
-    guchar* input;
-    gsize input_pos, input_len, input_capacity;
+    const guchar* input; /* Borrowed for this write only. */
+    gsize input_len;
+    guchar pending[255]; /* Unread prefix of an incomplete header or sub-block. */
+    gsize pending_len;
 
     /* extension context */
     GifExtensionPhase extension_phase;
@@ -122,6 +124,12 @@ struct _GifContext {
     /* error pointer */
     GError** error;
 };
+
+/* A loader write supplies at most G_MAXUINT bytes; include the saved prefix
+ * without overflowing even if the write is at that limit. */
+static guint64 gif_available(const GifContext* context) {
+    return (guint64)context->input_len + context->pending_len;
+}
 
 /* A short progressive read leaves the cursor unchanged. */
 static gboolean gif_read(GifContext* context, guchar* buffer, size_t len) {
@@ -137,11 +145,23 @@ static gboolean gif_read(GifContext* context, guchar* buffer, size_t len) {
 
         return retval;
     }
-    if (len > context->input_len - context->input_pos)
+    if (context->pending_len) {
+        gsize prefix = MIN(len, context->pending_len);
+        if (len - prefix > context->input_len)
+            return FALSE;
+        memcpy(buffer, context->pending, prefix);
+        context->pending_len -= prefix;
+        if (context->pending_len)
+            memmove(context->pending, context->pending + prefix, context->pending_len);
+        buffer += prefix;
+        len -= prefix;
+    }
+    else if (len > context->input_len)
         return FALSE;
     if (len != 0) {
-        memcpy(buffer, context->input + context->input_pos, len);
-        context->input_pos += len;
+        memcpy(buffer, context->input, len);
+        context->input += len;
+        context->input_len -= len;
     }
     return TRUE;
 }
@@ -156,7 +176,7 @@ static gint gif_read_palette(GifContext* context) {
     guchar* palette = context->local_palette ? context->local_palette : context->animation->color_map;
     gsize count = context->palette_bytes - context->palette_pos;
     if (context->file == NULL)
-        count = MIN(count, context->input_len - context->input_pos);
+        count = MIN(count, gif_available(context));
     if (!gif_read(context, palette + context->palette_pos, count))
         return -1;
     context->palette_pos += count;
@@ -167,7 +187,7 @@ static gint gif_read_palette(GifContext* context) {
 }
 
 static int gif_get_extension(GifContext* context) {
-    guchar file_block[255];
+    guchar block_buffer[255];
     if (context->extension_phase == EXT_LABEL) {
         guchar label;
         if (!gif_read(context, &label, 1))
@@ -195,23 +215,24 @@ static int gif_get_extension(GifContext* context) {
                 return 0;
         }
         count = context->block_count;
-        if (context->file) {
-            if (!gif_read(context, file_block, count))
+        if (context->file || context->pending_len) {
+            if (!gif_read(context, block_buffer, count))
                 return -1;
-            block = file_block;
+            block = block_buffer;
         }
         else {
-            gsize available = context->input_len - context->input_pos;
+            gsize available = context->input_len;
             if (available < count) {
                 /* Skipped data need not be carried over to the next write. */
                 if (context->extension_phase == EXT_SKIP) {
-                    context->input_pos = context->input_len;
+                    context->input_len = 0;
                     context->block_count -= available;
                 }
                 return -1;
             }
-            block = context->input + context->input_pos;
-            context->input_pos += count;
+            block = context->input;
+            context->input += count;
+            context->input_len -= count;
         }
         context->block_count = 0;
         switch (context->extension_phase) {
@@ -272,7 +293,7 @@ static int gif_read_lzw_block(GifContext* context) {
         return -1;
     if (context->block_count == 0)
         return 0;
-    if (!context->file && context->block_count > context->input_len - context->input_pos)
+    if (!context->file && context->block_count > gif_available(context))
         return -1;
 
     if (!g_uint_checked_add(&length, frame->lzw_length, context->block_count))
@@ -677,7 +698,6 @@ static GifContext* new_context(GdkPixbufModuleSizeFunc size_func,
 
 static void free_context(GifContext* context) {
     g_free(context->local_palette);
-    g_free(context->input);
     g_free(context);
 }
 
@@ -788,40 +808,26 @@ static gboolean gdk_pixbuf__gif_image_stop_load(gpointer data, GError** error) {
 static gboolean gdk_pixbuf__gif_image_load_increment(gpointer data, const guchar* buf, guint size, GError** error) {
     gint retval;
     GifContext* context = (GifContext*)data;
-    gsize unread = context->input_len - context->input_pos;
-    gsize needed;
 
     if (context->state == GIF_DONE)
         return TRUE;
-    if (!g_size_checked_add(&needed, unread, size))
-        goto no_memory;
-    if (needed > context->input_capacity) {
-        /* Leave room for a full GIF sub-block when writes are small. */
-        gsize capacity = MAX(needed, 255);
-        guchar* input = g_try_realloc(context->input, capacity);
-        if (input == NULL)
-            goto no_memory;
-        context->input = input;
-        context->input_capacity = capacity;
-    }
-    if (unread && context->input_pos)
-        memmove(context->input, context->input + context->input_pos, unread);
-    if (size)
-        memcpy(context->input + unread, buf, size);
-    context->input_pos = 0;
-    context->input_len = needed;
+    context->input = buf;
+    context->input_len = size;
     context->error = error;
     retval = gif_main_loop(context);
-    if (context->state == GIF_DONE) {
-        g_clear_pointer(&context->input, g_free);
-        context->input_pos = context->input_len = context->input_capacity = 0;
+    if (retval == -1 && context->input_len) {
+        if (context->input_len > sizeof context->pending - context->pending_len) {
+            g_set_error_literal(error, GDK_PIXBUF_ERROR, GDK_PIXBUF_ERROR_FAILED, "GIF input fragment is too large");
+            retval = -2;
+        }
+        else {
+            memcpy(context->pending + context->pending_len, context->input, context->input_len);
+            context->pending_len += context->input_len;
+        }
     }
+    context->input = NULL;
+    context->input_len = 0;
     return retval != -2;
-
-no_memory:
-    g_set_error_literal(error, GDK_PIXBUF_ERROR, GDK_PIXBUF_ERROR_INSUFFICIENT_MEMORY,
-                        "Not enough memory to load GIF file");
-    return FALSE;
 }
 
 static GdkPixbufAnimation* gdk_pixbuf__gif_image_load_animation(FILE* file, GError** error) {
