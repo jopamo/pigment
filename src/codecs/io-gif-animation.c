@@ -313,6 +313,7 @@ static gboolean composite_frame(GdkPixbufGifAnim* anim, GdkPixbufFrame* frame, g
     int width = MIN(frame->width, MAX(0, anim->width - frame->x_offset));
     int height = MIN(frame->height, MAX(0, anim->height - frame->y_offset));
     gboolean success = FALSE;
+    gboolean reuse_revert = FALSE;
     GdkPixbuf* revert_data = NULL;
     guint code_size = frame->lzw_code_size + 1;
     guint64 codes = (guint64)frame->lzw_length * 8 / code_size;
@@ -321,9 +322,17 @@ static gboolean composite_frame(GdkPixbufGifAnim* anim, GdkPixbufFrame* frame, g
         goto out;
 
     if (frame->action == GDK_PIXBUF_FRAME_REVERT && width > 0 && height > 0) {
-        revert_data = gdk_pixbuf_new(GDK_COLORSPACE_RGB, TRUE, 8, width, height);
-        if (revert_data == NULL)
-            goto out;
+        GdkPixbuf* saved = anim->last_frame_revert_data;
+        /* Disposal restores the saved pixels. For the same clipped rectangle,
+         * saving them again would reproduce the snapshot we already own. */
+        reuse_revert = !reset && saved != NULL && frame->x_offset == anim->last_frame->x_offset &&
+                       frame->y_offset == anim->last_frame->y_offset && width == gdk_pixbuf_get_width(saved) &&
+                       height == gdk_pixbuf_get_height(saved);
+        if (!reuse_revert) {
+            revert_data = gdk_pixbuf_new(GDK_COLORSPACE_RGB, TRUE, 8, width, height);
+            if (revert_data == NULL)
+                goto out;
+        }
     }
     if (codes != 0 && width > 0 && height > 0) {
         LZWDecoder* decoder;
@@ -359,9 +368,10 @@ static gboolean composite_frame(GdkPixbufGifAnim* anim, GdkPixbufFrame* frame, g
     if (n_indexes != 0)
         paint_rows(frame, index_buffer, n_indexes, gdk_pixbuf_get_pixels(anim->last_frame_data), stride, width, height);
 
-    g_clear_object(&anim->last_frame_revert_data);
-    anim->last_frame_revert_data = revert_data;
-    revert_data = NULL;
+    if (!reuse_revert) {
+        g_clear_object(&anim->last_frame_revert_data);
+        anim->last_frame_revert_data = g_steal_pointer(&revert_data);
+    }
     anim->last_frame = frame;
     success = TRUE;
 
