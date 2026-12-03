@@ -100,8 +100,9 @@ struct _GifContext {
     int x_offset;
     int y_offset;
 
-    /* Static read only */
+    /* File loading (single image or animation). */
     FILE* file;
+    gboolean first_frame_only;
 
     /* progressive read, only. */
     GdkPixbufModuleSizeFunc size_func;
@@ -286,7 +287,7 @@ static gboolean gif_check_size(GifContext* context, guint width, guint height) {
 }
 
 /* Return 1 for a complete data block, 0 for its terminator, or a parser error. */
-static int gif_read_lzw_block(GifContext* context, gboolean visible) {
+static int gif_read_lzw_block(GifContext* context, gboolean retain) {
     GdkPixbufFrame* frame = context->frame;
     guint length;
     if (context->block_count == 0 && !gif_read(context, &context->block_count, 1))
@@ -296,10 +297,10 @@ static int gif_read_lzw_block(GifContext* context, gboolean visible) {
     if (!context->file && context->block_count > gif_available(context))
         return -1;
 
-    guint* consumed = visible ? &frame->lzw_length : &context->skipped_length;
+    guint* consumed = retain ? &frame->lzw_length : &context->skipped_length;
     if (!g_uint_checked_add(&length, *consumed, context->block_count))
         goto no_memory;
-    if (visible) {
+    if (retain) {
         if (length > context->lzw_capacity) {
             guint doubled = context->lzw_capacity <= G_MAXUINT / 2 ? context->lzw_capacity * 2 : G_MAXUINT;
             guint capacity = MAX(length, doubled);
@@ -423,9 +424,11 @@ static int gif_get_lzw(GifContext* context) {
     GdkPixbufFrame* frame = context->frame;
     int width = MIN(frame->width, context->animation->width - frame->x_offset);
     int height = MIN(frame->height, context->animation->height - frame->y_offset);
+    gboolean retain =
+        width > 0 && height > 0 && (!context->first_frame_only || frame == context->animation->first_frame);
     previous_length = frame->lzw_length;
     do {
-        retval = gif_read_lzw_block(context, width > 0 && height > 0);
+        retval = gif_read_lzw_block(context, retain);
     } while (retval == 1);
     /* Only completed data blocks can change the prepared canvas. */
     if (retval != -2 && context->animation->first_frame == context->frame && frame->lzw_length != previous_length) {
@@ -740,6 +743,7 @@ static GdkPixbuf* gdk_pixbuf__gif_image_load(FILE* file, GError** error) {
     }
 
     context->file = file;
+    context->first_frame_only = TRUE;
     context->error = error;
 
     retval = gif_main_loop(context);
