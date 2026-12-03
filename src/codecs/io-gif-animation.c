@@ -224,6 +224,22 @@ int gdk_pixbuf_gif_anim_iter_get_delay_time(GdkPixbufAnimationIter* anim_iter) {
         return -1; /* show last frame forever */
 }
 
+/* The snapshot is a separate RGBA allocation sized to the frame's visible rectangle. */
+static void copy_revert_area(GdkPixbuf* canvas, GdkPixbuf* snapshot, const GdkPixbufFrame* frame, gboolean restore) {
+    gsize canvas_stride = gdk_pixbuf_get_rowstride(canvas);
+    gsize snapshot_stride = gdk_pixbuf_get_rowstride(snapshot);
+    gsize row_bytes = (gsize)gdk_pixbuf_get_width(snapshot) * 4;
+    int height = gdk_pixbuf_get_height(snapshot);
+    guchar* region = gdk_pixbuf_get_pixels(canvas) + frame->y_offset * canvas_stride + frame->x_offset * 4;
+    guchar* saved = gdk_pixbuf_get_pixels(snapshot);
+    for (int y = 0; y < height; y++) {
+        if (restore)
+            memcpy(region + y * canvas_stride, saved + y * snapshot_stride, row_bytes);
+        else
+            memcpy(saved + y * snapshot_stride, region + y * canvas_stride, row_bytes);
+    }
+}
+
 static void dispose_frame(GdkPixbufGifAnim* anim) {
     GdkPixbufFrame* frame = anim->last_frame;
     guchar* pixels;
@@ -251,10 +267,7 @@ static void dispose_frame(GdkPixbufGifAnim* anim) {
         case GDK_PIXBUF_FRAME_REVERT:
             /* Replace previous area with last retained area */
             if (anim->last_frame_revert_data != NULL)
-                gdk_pixbuf_copy_area(anim->last_frame_revert_data, 0, 0,
-                                     gdk_pixbuf_get_width(anim->last_frame_revert_data),
-                                     gdk_pixbuf_get_height(anim->last_frame_revert_data), anim->last_frame_data,
-                                     anim->last_frame->x_offset, anim->last_frame->y_offset);
+                copy_revert_area(anim->last_frame_data, anim->last_frame_revert_data, frame, TRUE);
             break;
     }
 }
@@ -337,8 +350,7 @@ static gboolean composite_frame(GdkPixbufGifAnim* anim, GdkPixbufFrame* frame, g
     else
         dispose_frame(anim);
     if (revert_data != NULL)
-        gdk_pixbuf_copy_area(anim->last_frame_data, frame->x_offset, frame->y_offset, gdk_pixbuf_get_width(revert_data),
-                             gdk_pixbuf_get_height(revert_data), revert_data, 0, 0);
+        copy_revert_area(anim->last_frame_data, revert_data, frame, FALSE);
 
     if (n_indexes != 0)
         paint_rows(frame, index_buffer, n_indexes, gdk_pixbuf_get_pixels(anim->last_frame_data), stride, width, height);
