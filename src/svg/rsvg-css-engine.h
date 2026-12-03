@@ -87,13 +87,7 @@ G_GNUC_INTERNAL
 gboolean rsvg_css_engine_set_user_stylesheet(RsvgCssEngine* engine, const char* data, size_t len);
 
 G_GNUC_INTERNAL
-void rsvg_css_engine_apply_styles(RsvgCssEngine* engine,
-                                  RsvgNode* node,
-                                  RsvgState* state,
-                                  const char* tag,
-                                  const char* klass,
-                                  const char* id,
-                                  RsvgPropertyBag* atts);
+void rsvg_css_engine_apply_styles(RsvgCssEngine* engine, RsvgNode* node, RsvgPropertyBag* atts);
 
 G_GNUC_INTERNAL
 RsvgCssEngine* rsvg_css_engine_new(RsvgHandle* ctx);

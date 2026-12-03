@@ -41,17 +41,14 @@
 #include <errno.h>
 
 static void rsvg_node_marker_set_atts(RsvgNode* self, RsvgHandle* ctx, RsvgPropertyBag* atts) {
-    const char *klazz = NULL, *id = NULL, *value;
+    const char* value;
     RsvgMarker* marker;
     marker = (RsvgMarker*)self;
 
     if (rsvg_property_bag_size(atts)) {
         if ((value = rsvg_property_bag_lookup(atts, "id"))) {
-            id = value;
-            rsvg_defs_register_name(ctx->priv->defs, id, &marker->super);
+            rsvg_defs_register_name(ctx->priv->defs, value, &marker->super);
         }
-        if ((value = rsvg_property_bag_lookup(atts, "class")))
-            klazz = value;
         if ((value = rsvg_property_bag_lookup(atts, "viewBox")))
             marker->vbox = rsvg_css_parse_vbox(value);
         if ((value = rsvg_property_bag_lookup(atts, "refX")))
@@ -76,7 +73,7 @@ static void rsvg_node_marker_set_atts(RsvgNode* self, RsvgHandle* ctx, RsvgPrope
         }
         if ((value = rsvg_property_bag_lookup(atts, "preserveAspectRatio")))
             marker->preserve_aspect_ratio = rsvg_css_parse_aspect_ratio(value);
-        rsvg_parse_style_attrs(ctx, self->state, "marker", klazz, id, atts);
+        rsvg_parse_style_attrs(ctx, self, atts);
     }
 }
 

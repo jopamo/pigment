@@ -30,7 +30,7 @@
 #include <string.h>
 
 static void rsvg_mask_set_atts(RsvgNode* self, RsvgHandle* ctx, RsvgPropertyBag* atts) {
-    const char *id = NULL, *klazz = NULL, *value;
+    const char* value;
     RsvgMask* mask;
     mask = (RsvgMask*)self;
 
@@ -56,14 +56,11 @@ static void rsvg_mask_set_atts(RsvgNode* self, RsvgHandle* ctx, RsvgPropertyBag*
         if ((value = rsvg_property_bag_lookup(atts, "height")))
             mask->height = _rsvg_css_parse_length(value);
         if ((value = rsvg_property_bag_lookup(atts, "id"))) {
-            id = value;
-            rsvg_defs_register_name(ctx->priv->defs, id, &mask->super);
+            rsvg_defs_register_name(ctx->priv->defs, value, &mask->super);
         }
-        if ((value = rsvg_property_bag_lookup(atts, "class")))
-            klazz = value;
     }
 
-    rsvg_parse_style_attrs(ctx, mask->super.state, "mask", klazz, id, atts);
+    rsvg_parse_style_attrs(ctx, self, atts);
 }
 
 RsvgNode* rsvg_new_mask(void) {
@@ -82,7 +79,7 @@ RsvgNode* rsvg_new_mask(void) {
 }
 
 static void rsvg_clip_path_set_atts(RsvgNode* self, RsvgHandle* ctx, RsvgPropertyBag* atts) {
-    const char *id = NULL, *klazz = NULL, *value = NULL;
+    const char* value = NULL;
     RsvgClipPath* clip_path;
 
     clip_path = (RsvgClipPath*)self;
@@ -95,14 +92,11 @@ static void rsvg_clip_path_set_atts(RsvgNode* self, RsvgHandle* ctx, RsvgPropert
                 clip_path->units = userSpaceOnUse;
         }
         if ((value = rsvg_property_bag_lookup(atts, "id"))) {
-            id = value;
-            rsvg_defs_register_name(ctx->priv->defs, id, &clip_path->super);
+            rsvg_defs_register_name(ctx->priv->defs, value, &clip_path->super);
         }
-        if ((value = rsvg_property_bag_lookup(atts, "class")))
-            klazz = value;
     }
 
-    rsvg_parse_style_attrs(ctx, clip_path->super.state, "clipPath", klazz, id, atts);
+    rsvg_parse_style_attrs(ctx, self, atts);
 }
 
 RsvgNode* rsvg_new_clip_path(void) {

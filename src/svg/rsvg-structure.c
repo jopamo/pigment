@@ -129,17 +129,14 @@ void _rsvg_node_free(RsvgNode* self) {
 }
 
 static void rsvg_node_group_set_atts(RsvgNode* self, RsvgHandle* ctx, RsvgPropertyBag* atts) {
-    const char *klazz = NULL, *id = NULL, *value;
+    const char* value;
 
     if (rsvg_property_bag_size(atts)) {
-        if ((value = rsvg_property_bag_lookup(atts, "class")))
-            klazz = value;
         if ((value = rsvg_property_bag_lookup(atts, "id"))) {
-            id = value;
             rsvg_defs_register_name(ctx->priv->defs, value, self);
         }
 
-        rsvg_parse_style_attrs(ctx, self->state, "g", klazz, id, atts);
+        rsvg_parse_style_attrs(ctx, self, atts);
     }
 }
 
@@ -371,14 +368,9 @@ static void rsvg_node_svg_set_atts(RsvgNode* self, RsvgHandle* ctx, RsvgProperty
 }
 
 void _rsvg_node_svg_apply_atts(RsvgNodeSvg* self, RsvgHandle* ctx) {
-    const char *id = NULL, *klazz = NULL, *value;
-    if (((RsvgNode*)self)->atts && rsvg_property_bag_size(((RsvgNode*)self)->atts)) {
-        if ((value = rsvg_property_bag_lookup(((RsvgNode*)self)->atts, "class")))
-            klazz = value;
-        if ((value = rsvg_property_bag_lookup(((RsvgNode*)self)->atts, "id")))
-            id = value;
-        rsvg_parse_style_attrs(ctx, ((RsvgNode*)self)->state, "svg", klazz, id, ((RsvgNode*)self)->atts);
-    }
+    RsvgNode* node = (RsvgNode*)self;
+    if (node->atts && rsvg_property_bag_size(node->atts))
+        rsvg_parse_style_attrs(ctx, node, node->atts);
 }
 
 static void _rsvg_svg_free(RsvgNode* self) {
@@ -408,7 +400,7 @@ static void rsvg_node_use_free(RsvgNode* node) {
 }
 
 static void rsvg_node_use_set_atts(RsvgNode* self, RsvgHandle* ctx, RsvgPropertyBag* atts) {
-    const char *value = NULL, *klazz = NULL, *id = NULL;
+    const char* value = NULL;
     RsvgNodeUse* use;
 
     use = (RsvgNodeUse*)self;
@@ -421,10 +413,7 @@ static void rsvg_node_use_set_atts(RsvgNode* self, RsvgHandle* ctx, RsvgProperty
             use->w = _rsvg_css_parse_length(value);
         if ((value = rsvg_property_bag_lookup(atts, "height")))
             use->h = _rsvg_css_parse_length(value);
-        if ((value = rsvg_property_bag_lookup(atts, "class")))
-            klazz = value;
         if ((value = rsvg_property_bag_lookup(atts, "id"))) {
-            id = value;
             rsvg_defs_register_name(ctx->priv->defs, value, &use->super);
         }
         value = rsvg_property_bag_lookup(atts, "href");
@@ -434,7 +423,7 @@ static void rsvg_node_use_set_atts(RsvgNode* self, RsvgHandle* ctx, RsvgProperty
             g_free(use->link);
             use->link = g_strdup(value);
         }
-        rsvg_parse_style_attrs(ctx, self->state, "use", klazz, id, atts);
+        rsvg_parse_style_attrs(ctx, self, atts);
     }
 }
 
@@ -456,13 +445,10 @@ RsvgNode* rsvg_new_use(void) {
 static void rsvg_node_symbol_set_atts(RsvgNode* self, RsvgHandle* ctx, RsvgPropertyBag* atts) {
     RsvgNodeSymbol* symbol = (RsvgNodeSymbol*)self;
 
-    const char *klazz = NULL, *value, *id = NULL;
+    const char* value;
 
     if (rsvg_property_bag_size(atts)) {
-        if ((value = rsvg_property_bag_lookup(atts, "class")))
-            klazz = value;
         if ((value = rsvg_property_bag_lookup(atts, "id"))) {
-            id = value;
             rsvg_defs_register_name(ctx->priv->defs, value, &symbol->super);
         }
         if ((value = rsvg_property_bag_lookup(atts, "viewBox")))
@@ -470,7 +456,7 @@ static void rsvg_node_symbol_set_atts(RsvgNode* self, RsvgHandle* ctx, RsvgPrope
         if ((value = rsvg_property_bag_lookup(atts, "preserveAspectRatio")))
             symbol->preserve_aspect_ratio = rsvg_css_parse_aspect_ratio(value);
 
-        rsvg_parse_style_attrs(ctx, self->state, "symbol", klazz, id, atts);
+        rsvg_parse_style_attrs(ctx, self, atts);
     }
 }
 

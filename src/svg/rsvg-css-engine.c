@@ -118,20 +118,15 @@ gboolean rsvg_css_engine_set_user_stylesheet(RsvgCssEngine* engine, const char* 
     return FALSE;
 }
 
-void rsvg_css_engine_apply_styles(RsvgCssEngine* engine,
-                                  RsvgNode* node,
-                                  RsvgState* state,
-                                  const char* tag,
-                                  const char* klass,
-                                  const char* id,
-                                  RsvgPropertyBag* atts) {
+void rsvg_css_engine_apply_styles(RsvgCssEngine* engine, RsvgNode* node, RsvgPropertyBag* atts) {
     if (engine == NULL)
         return;
+    RsvgState* state = node->state;
 
     if (atts != NULL && rsvg_property_bag_size(atts) > 0)
         rsvg_parse_style_pairs(engine->ctx, state, atts);
 
-    rsvg_css_apply_matching(engine, state, tag, klass, id);
+    rsvg_css_apply_matching(engine, state, node->name, node->klass, node->id);
 
     if (atts != NULL && rsvg_property_bag_size(atts) > 0) {
         const char* value;
@@ -141,7 +136,7 @@ void rsvg_css_engine_apply_styles(RsvgCssEngine* engine,
         if ((value = rsvg_property_bag_lookup(atts, "transform")) != NULL)
             rsvg_parse_transform_attr(engine->ctx, state, value);
     }
-    else if (node != NULL && node->style_attr != NULL && !rsvg_css_parse_inline(engine, state, node->style_attr)) {
+    else if (node->style_attr != NULL && !rsvg_css_parse_inline(engine, state, node->style_attr)) {
         g_warning("Inline style exceeds CSS parser limits");
     }
 }

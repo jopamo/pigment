@@ -226,7 +226,7 @@ static void rsvg_stop_set_atts(RsvgNode* self, RsvgHandle* ctx, RsvgPropertyBag*
             stop->offset = offset;
         }
     }
-    rsvg_parse_style_attrs(ctx, self->state, self->name, self->klass, self->id, atts);
+    rsvg_parse_style_attrs(ctx, self, atts);
     rsvg_gradient_stop_update_style(stop);
 }
 
@@ -290,7 +290,7 @@ static void rsvg_linear_gradient_set_atts(RsvgNode* self, RsvgHandle* ctx, RsvgP
                 grad->obj_bbox = TRUE;
             grad->hasbbox = TRUE;
         }
-        rsvg_parse_style_attrs(ctx, self->state, "linearGradient", NULL, NULL, atts);
+        rsvg_parse_style_attrs(ctx, self, atts);
     }
 }
 
@@ -374,7 +374,7 @@ static void rsvg_radial_gradient_set_atts(RsvgNode* self, RsvgHandle* ctx, RsvgP
                 grad->obj_bbox = TRUE;
             grad->hasbbox = TRUE;
         }
-        rsvg_parse_style_attrs(ctx, self->state, "radialGradient", NULL, NULL, atts);
+        rsvg_parse_style_attrs(ctx, self, atts);
     }
 }
 

@@ -1178,13 +1178,8 @@ void rsvg_parse_transform_attr(RsvgHandle* ctx, RsvgState* state, const char* st
  * Parses style and transform attributes and modifies state at top of
  * stack.
  **/
-void rsvg_parse_style_attrs(RsvgHandle* ctx,
-                            RsvgState* state,
-                            const char* tag,
-                            const char* klazz,
-                            const char* id,
-                            RsvgPropertyBag* atts) {
-    rsvg_css_engine_apply_styles(ctx->priv->css_engine, NULL, state, tag, klazz, id, atts);
+void rsvg_parse_style_attrs(RsvgHandle* ctx, RsvgNode* node, RsvgPropertyBag* atts) {
+    rsvg_css_engine_apply_styles(ctx->priv->css_engine, node, atts);
 }
 
 RsvgState* rsvg_current_state(RsvgDrawingCtx* ctx) {

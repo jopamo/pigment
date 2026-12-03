@@ -196,7 +196,7 @@ static void rsvg_node_image_draw(RsvgNode* self, RsvgDrawingCtx* ctx, int domina
 }
 
 static void rsvg_node_image_set_atts(RsvgNode* self, RsvgHandle* ctx, RsvgPropertyBag* atts) {
-    const char *klazz = NULL, *id = NULL, *value;
+    const char* value;
     RsvgNodeImage* image = (RsvgNodeImage*)self;
 
     if (rsvg_property_bag_size(atts)) {
@@ -219,16 +219,13 @@ static void rsvg_node_image_set_atts(RsvgNode* self, RsvgHandle* ctx, RsvgProper
 #endif
             }
         }
-        if ((value = rsvg_property_bag_lookup(atts, "class")))
-            klazz = value;
         if ((value = rsvg_property_bag_lookup(atts, "id"))) {
-            id = value;
-            rsvg_defs_register_name(ctx->priv->defs, id, &image->super);
+            rsvg_defs_register_name(ctx->priv->defs, value, &image->super);
         }
         if ((value = rsvg_property_bag_lookup(atts, "preserveAspectRatio")))
             image->preserve_aspect_ratio = rsvg_css_parse_aspect_ratio(value);
 
-        rsvg_parse_style_attrs(ctx, image->super.state, "image", klazz, id, atts);
+        rsvg_parse_style_attrs(ctx, self, atts);
     }
 }
 

@@ -60,7 +60,7 @@ static void rsvg_node_path_draw(RsvgNode* self, RsvgDrawingCtx* ctx, int dominat
 }
 
 static void rsvg_node_path_set_atts(RsvgNode* self, RsvgHandle* ctx, RsvgPropertyBag* atts) {
-    const char *klazz = NULL, *id = NULL, *value;
+    const char* value;
     RsvgNodePath* path = (RsvgNodePath*)self;
 
     if (rsvg_property_bag_size(atts)) {
@@ -69,14 +69,11 @@ static void rsvg_node_path_set_atts(RsvgNode* self, RsvgHandle* ctx, RsvgPropert
                 rsvg_cairo_path_destroy(path->path);
             path->path = rsvg_parse_path(value);
         }
-        if ((value = rsvg_property_bag_lookup(atts, "class")))
-            klazz = value;
         if ((value = rsvg_property_bag_lookup(atts, "id"))) {
-            id = value;
             rsvg_defs_register_name(ctx->priv->defs, value, self);
         }
 
-        rsvg_parse_style_attrs(ctx, self->state, "path", klazz, id, atts);
+        rsvg_parse_style_attrs(ctx, self, atts);
     }
 }
 
@@ -103,7 +100,7 @@ static cairo_path_t* _rsvg_node_poly_build_path(const char* value, gboolean clos
 
 static void _rsvg_node_poly_set_atts(RsvgNode* self, RsvgHandle* ctx, RsvgPropertyBag* atts) {
     RsvgNodePoly* poly = (RsvgNodePoly*)self;
-    const char *klazz = NULL, *id = NULL, *value;
+    const char* value;
 
     if (rsvg_property_bag_size(atts)) {
         /* support for svg < 1.0 which used verts */
@@ -112,16 +109,11 @@ static void _rsvg_node_poly_set_atts(RsvgNode* self, RsvgHandle* ctx, RsvgProper
                 rsvg_cairo_path_destroy(poly->path);
             poly->path = _rsvg_node_poly_build_path(value, RSVG_NODE_TYPE(self) == RSVG_NODE_TYPE_POLYGON);
         }
-        if ((value = rsvg_property_bag_lookup(atts, "class")))
-            klazz = value;
         if ((value = rsvg_property_bag_lookup(atts, "id"))) {
-            id = value;
             rsvg_defs_register_name(ctx->priv->defs, value, self);
         }
 
-        rsvg_parse_style_attrs(ctx, self->state,
-                               RSVG_NODE_TYPE(self) == RSVG_NODE_TYPE_POLYLINE ? "polyline" : "polygon", klazz, id,
-                               atts);
+        rsvg_parse_style_attrs(ctx, self, atts);
     }
 }
 
@@ -224,7 +216,7 @@ struct _RsvgNodeLine {
 typedef struct _RsvgNodeLine RsvgNodeLine;
 
 static void _rsvg_node_line_set_atts(RsvgNode* self, RsvgHandle* ctx, RsvgPropertyBag* atts) {
-    const char *klazz = NULL, *id = NULL, *value;
+    const char* value;
     RsvgNodeLine* line = (RsvgNodeLine*)self;
 
     if (rsvg_property_bag_size(atts)) {
@@ -236,14 +228,11 @@ static void _rsvg_node_line_set_atts(RsvgNode* self, RsvgHandle* ctx, RsvgProper
             line->x2 = _rsvg_css_parse_length(value);
         if ((value = rsvg_property_bag_lookup(atts, "y2")))
             line->y2 = _rsvg_css_parse_length(value);
-        if ((value = rsvg_property_bag_lookup(atts, "class")))
-            klazz = value;
         if ((value = rsvg_property_bag_lookup(atts, "id"))) {
-            id = value;
             rsvg_defs_register_name(ctx->priv->defs, value, self);
         }
 
-        rsvg_parse_style_attrs(ctx, self->state, "line", klazz, id, atts);
+        rsvg_parse_style_attrs(ctx, self, atts);
     }
 }
 
@@ -305,7 +294,7 @@ static void basic_shape_set_atts(RsvgNode* node, RsvgHandle* ctx, RsvgPropertyBa
     }
     if (node->id)
         rsvg_defs_register_name(ctx->priv->defs, node->id, node);
-    rsvg_parse_style_attrs(ctx, node->state, node->name, node->klass, node->id, atts);
+    rsvg_parse_style_attrs(ctx, node, atts);
 }
 
 /* Called after cascading document or replacement user styles. Do not

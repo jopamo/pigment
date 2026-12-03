@@ -156,7 +156,7 @@ static GString* _rsvg_text_chomp(RsvgState* state, GString* in, gboolean first, 
 }
 
 static void _rsvg_node_text_set_atts(RsvgNode* self, RsvgHandle* ctx, RsvgPropertyBag* atts) {
-    const char *klazz = NULL, *id = NULL, *value;
+    const char* value;
     RsvgNodeText* text = (RsvgNodeText*)self;
 
     if (rsvg_property_bag_size(atts)) {
@@ -168,14 +168,11 @@ static void _rsvg_node_text_set_atts(RsvgNode* self, RsvgHandle* ctx, RsvgProper
             text->dx = _rsvg_css_parse_length(value);
         if ((value = rsvg_property_bag_lookup(atts, "dy")))
             text->dy = _rsvg_css_parse_length(value);
-        if ((value = rsvg_property_bag_lookup(atts, "class")))
-            klazz = value;
         if ((value = rsvg_property_bag_lookup(atts, "id"))) {
-            id = value;
             rsvg_defs_register_name(ctx->priv->defs, value, self);
         }
 
-        rsvg_parse_style_attrs(ctx, self->state, "text", klazz, id, atts);
+        rsvg_parse_style_attrs(ctx, self, atts);
     }
 }
 
@@ -411,7 +408,7 @@ static int _rsvg_node_text_length_tspan(RsvgNodeText* self,
 }
 
 static void _rsvg_node_tspan_set_atts(RsvgNode* self, RsvgHandle* ctx, RsvgPropertyBag* atts) {
-    const char *klazz = NULL, *id = NULL, *value;
+    const char* value;
     RsvgNodeText* text = (RsvgNodeText*)self;
 
     if (rsvg_property_bag_size(atts)) {
@@ -423,14 +420,11 @@ static void _rsvg_node_tspan_set_atts(RsvgNode* self, RsvgHandle* ctx, RsvgPrope
             text->dx = _rsvg_css_parse_length(value);
         if ((value = rsvg_property_bag_lookup(atts, "dy")))
             text->dy = _rsvg_css_parse_length(value);
-        if ((value = rsvg_property_bag_lookup(atts, "class")))
-            klazz = value;
         if ((value = rsvg_property_bag_lookup(atts, "id"))) {
-            id = value;
             rsvg_defs_register_name(ctx->priv->defs, value, self);
         }
 
-        rsvg_parse_style_attrs(ctx, self->state, "tspan", klazz, id, atts);
+        rsvg_parse_style_attrs(ctx, self, atts);
     }
 }
 
