@@ -68,6 +68,24 @@ typedef struct {
     guint16* fallback; /* only for a folded substring search */
 } Predicate;
 
+enum { EQUAL_SENSITIVE = 1, EQUAL_FOLDED = 2, EQUAL_MANY = 4 };
+
+typedef struct {
+    Atom* presence;
+    GArray* remaining; /* operators other than presence and equality */
+    Atom* equal;       /* one equality, or a representative with the shared prefix */
+    guint16 prefix_len, max_operand;
+    guint equal_modes;
+} AttributeIndex;
+
+G_STATIC_ASSERT(RSVG_MAX_CSS_SELECTOR_LENGTH + 4 <= G_MAXUINT16);
+
+static void attribute_index_free(gpointer data) {
+    AttributeIndex* index = data;
+    g_clear_pointer(&index->remaining, g_array_unref);
+    g_free(index);
+}
+
 static char ascii_fold(char c) {
     return c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c;
 }
@@ -82,12 +100,27 @@ static void index_attribute(RsvgCssSheet* sheet, Atom* atom, char* part) {
     if (strchr(name, ':') || !strcmp(name, "xmlns"))
         return; /* not a null-namespace attribute */
     if (!sheet->attributes)
-        sheet->attributes = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, (GDestroyNotify)g_array_unref);
-    GArray* predicates = g_hash_table_lookup(sheet->attributes, name);
-    if (!predicates) {
-        predicates = g_array_new(FALSE, FALSE, sizeof(Predicate));
-        g_hash_table_insert(sheet->attributes, g_strdup(name), predicates);
+        sheet->attributes = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, attribute_index_free);
+    AttributeIndex* index = g_hash_table_lookup(sheet->attributes, name);
+    if (!index) {
+        index = g_new0(AttributeIndex, 1);
+        g_hash_table_insert(sheet->attributes, g_strdup(name), index);
     }
+    if (part[1] == '?') {
+        index->presence = atom;
+        return;
+    }
+    if (part[1] == '=') {
+        if (index->equal)
+            index->equal_modes |= EQUAL_MANY;
+        index->equal = atom;
+        index->prefix_len = value - atom->key;
+        index->max_operand = MAX(index->max_operand, strlen(value));
+        index->equal_modes |= part[2] == 'i' ? EQUAL_FOLDED : EQUAL_SENSITIVE;
+        return;
+    }
+    if (!index->remaining)
+        index->remaining = g_array_new(FALSE, FALSE, sizeof(Predicate));
     Predicate test = {atom, value, strlen(value), NULL};
     if (atom->key[1] == '*' && atom->key[2] == 'i' && test.length) {
         /* The atom allocation includes aligned trailing prefix lengths. */
@@ -102,7 +135,7 @@ static void index_attribute(RsvgCssSheet* sheet, Atom* atom, char* part) {
             test.fallback[i] = k;
         }
     }
-    g_array_append_val(predicates, test);
+    g_array_append_val(index->remaining, test);
 }
 
 void rsvg_css_sheet_add_selector(RsvgCssSheet* sheet, const char* key, GHashTable* declarations) {
@@ -133,6 +166,11 @@ void rsvg_css_sheet_add_selector(RsvgCssSheet* sheet, const char* key, GHashTabl
         /* Nine bits per column: at most 256 simple selectors per column. */
         specificity += kind == ID ? 1u << 18 : kind == TAG ? 1 : kind == UNIVERSAL ? 0 : 1u << 9;
         sheet->kinds |= kind;
+        /* Equivalent i-operands share an atom, not a declaration map. */
+        if (kind == ATTRIBUTE && part[1] == '=' && part[2] == 'i') {
+            for (char* v = strchr(part + 3, RSVG_ATTRIBUTE_SEPARATOR) + 1; *v; v++)
+                *v = ascii_fold(*v);
+        }
         Atom* atom = g_hash_table_lookup(sheet->atoms, part);
         if (!atom) {
             size_t bytes = len + 1;
@@ -282,15 +320,11 @@ static gboolean attr_equal(const char* a, const char* b, size_t n, gboolean fold
 
 static gboolean attribute_matches(const Predicate* test, const char* text, size_t len) {
     char op = test->atom->key[1];
-    if (op == '?')
-        return TRUE;
     const char* value = test->value;
     size_t n = test->length;
     gboolean fold = test->atom->key[2] == 'i';
     if (len < n)
         return FALSE;
-    if (op == '=')
-        return len == n && attr_equal(text, value, n, fold);
     if (op == '|')
         return (len == n || text[n] == '-') && attr_equal(text, value, n, fold);
     if (!n)
@@ -324,6 +358,30 @@ static gboolean attribute_matches(const Predicate* test, const char* text, size_
     return FALSE;
 }
 
+/* The prefix and the longest operand come from admitted atoms for this
+ * same name, so their combined length fits the compiled term buffer. */
+static void probe_equal(const RsvgCssSheet* sheet,
+                        Present* set,
+                        const AttributeIndex* index,
+                        const char* text,
+                        size_t len) {
+    char key[RSVG_MAX_CSS_SELECTOR_LENGTH + 4];
+    memcpy(key, index->equal->key, index->prefix_len);
+    char* operand = key + index->prefix_len;
+    if (index->equal_modes & EQUAL_SENSITIVE) {
+        key[2] = 's';
+        memcpy(operand, text, len + 1);
+        record(set, g_hash_table_lookup(sheet->atoms, key));
+    }
+    if (index->equal_modes & EQUAL_FOLDED) {
+        key[2] = 'i';
+        for (size_t i = 0; i < len; i++)
+            operand[i] = ascii_fold(text[i]);
+        operand[len] = 0;
+        record(set, g_hash_table_lookup(sheet->atoms, key));
+    }
+}
+
 static void identify(const RsvgCssSheet* sheet, const RsvgNode* node, Present* set) {
     const char *tag = node->name, *klass = node->klass, *id = node->id;
     if (sheet->kinds & (POSITION | EXACT | STRUCTURAL)) {
@@ -349,12 +407,28 @@ static void identify(const RsvgCssSheet* sheet, const RsvgNode* node, Present* s
     }
     if (sheet->attributes && node->atts) {
         for (const char** entry = node->atts; *entry; entry += 2) {
-            GArray* tests = g_hash_table_lookup(sheet->attributes, entry[0]);
-            if (!tests)
+            const AttributeIndex* index = g_hash_table_lookup(sheet->attributes, entry[0]);
+            if (!index)
                 continue;
-            size_t len = strlen(entry[1]);
-            for (guint i = 0; i < tests->len; i++) {
-                const Predicate* test = &g_array_index(tests, Predicate, i);
+            record(set, index->presence);
+            size_t len = index->remaining ? strlen(entry[1]) : 0;
+            if (index->equal_modes & EQUAL_MANY) {
+                if (!index->remaining)
+                    len = strnlen(entry[1], index->max_operand + 1);
+                if (len <= index->max_operand)
+                    probe_equal(sheet, set, index, entry[1], len);
+            }
+            else if (index->equal) {
+                /* No hash or key construction for a single operand. */
+                const char* operand = index->equal->key + index->prefix_len;
+                if (!(index->equal_modes & EQUAL_FOLDED ? g_ascii_strcasecmp(entry[1], operand)
+                                                        : strcmp(entry[1], operand)))
+                    record(set, index->equal);
+            }
+            if (!index->remaining)
+                continue;
+            for (guint i = 0; i < index->remaining->len; i++) {
+                const Predicate* test = &g_array_index(index->remaining, Predicate, i);
                 if (attribute_matches(test, entry[1], len))
                     record(set, test->atom);
             }
