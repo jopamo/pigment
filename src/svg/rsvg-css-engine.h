@@ -44,6 +44,9 @@ gboolean rsvg_css_engine_parse_into_props(RsvgCssEngine* engine,
                                           gboolean emit_warnings);
 
 G_GNUC_INTERNAL
+gboolean rsvg_css_parse_inline(RsvgCssEngine* engine, RsvgState* state, const char* str);
+
+G_GNUC_INTERNAL
 void rsvg_css_define_style(GHashTable* css_props,
                            const gchar* selector,
                            const gchar* style_name,

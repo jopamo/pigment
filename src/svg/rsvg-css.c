@@ -759,17 +759,54 @@ PangoStretch rsvg_css_parse_font_stretch(const char* str, gboolean* inherit) {
     return PANGO_STRETCH_NORMAL;
 }
 
-const char* rsvg_css_parse_font_family(const char* str, gboolean* inherit) {
-    SETINHERIT();
+typedef struct {
+    const char* input;
+    GString* names;
+    size_t copied;
+} FontFamilies;
 
+/* Pango takes a family list, not CSS string literals. Remove only string
+ * delimiters, keeping punctuation within each name and between families. */
+static lxa2_status font_family_token(void* context, const lxa2_css_token* t) {
+    FontFamilies* families = context;
+    if (t->kind != LXA2_CSS_STRING)
+        return LXA2_OK;
+    g_string_append_len(families->names, families->input + families->copied, t->begin - families->copied);
+    if (t->flags & LXA2_CSS_DECODE) {
+        size_t bytes, at = families->names->len;
+        if (lxa2_css_decode(t->spelling, NULL, 0, &bytes) != LXA2_OK)
+            return LXA2_LIMIT;
+        g_string_set_size(families->names, at + bytes);
+        if (lxa2_css_decode(t->spelling, (uint8_t*)families->names->str + at, bytes, &bytes) != LXA2_OK)
+            return LXA2_LIMIT;
+    }
+    else if (t->spelling.size)
+        g_string_append_len(families->names, (const char*)t->spelling.data, t->spelling.size);
+    families->copied = t->end;
+    return LXA2_OK;
+}
+
+char* rsvg_css_parse_font_family(const char* str, gboolean* inherit) {
+    SETINHERIT();
     if (!str)
         return NULL;
-    else if (!strcmp(str, "inherit")) {
+    if (!strcmp(str, "inherit")) {
         UNSETINHERIT();
         return NULL;
     }
-    else
-        return str;
+    if (!strpbrk(str, "\"'"))
+        return g_strdup(str);
+    size_t len = strlen(str);
+    if (len > RSVG_MAX_CSS_SIZE)
+        return NULL;
+    FontFamilies families = {str, g_string_sized_new(len), 0};
+    if (lxa2_css_scan((lxa2_span){(const uint8_t*)str, len}, RSVG_MAX_CSS_SIZE, font_family_token, &families) !=
+        LXA2_OK) {
+        g_string_free(families.names, TRUE);
+        return NULL;
+    }
+    g_string_append_len(families.names, str + families.copied, len - families.copied);
+    return g_string_free(families.names, FALSE);
 }
 
 gchar** rsvg_css_parse_list(const char* in_str, guint* out_list_len) {

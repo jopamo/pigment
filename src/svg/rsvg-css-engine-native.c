@@ -1,6 +1,7 @@
 /* Native, consumer-scoped stylesheet adapter. No libcroco objects. */
 #include "config.h"
 #include "rsvg-css-engine.h"
+#include "rsvg-styles.h"
 
 #include <string.h>
 #include "liblexa2/css.h"
@@ -107,6 +108,14 @@ static gboolean keyword(lxa2_span text, const char* word) {
             return FALSE;
     }
     return TRUE;
+}
+
+static void fold_property_name(char* name, size_t len) {
+    if (len >= 2 && !memcmp(name, "--", 2))
+        return;
+    for (size_t i = 0; i < len; i++)
+        if (name[i] >= 'A' && name[i] <= 'Z')
+            name[i] += 'a' - 'A';
 }
 
 /* Sheet-local records borrow the immutable input, except for cooked spellings
@@ -583,6 +592,7 @@ static gboolean declarations(ParseSession* session,
                              SheetTokens* tokens,
                              Blocks* blocks,
                              RuleFrame frame,
+                             gboolean nested_rules,
                              Declarations* list) {
     gboolean no_more_blocks = FALSE;
     while (frame.at < frame.after) {
@@ -635,7 +645,7 @@ static gboolean declarations(ParseSession* session,
                 before_bang = decl.after;
             decl.after = frame.at;
             components++;
-            if (brace_after && (!value || (!custom && components > 3))) {
+            if (nested_rules && brace_after && (!value || (!custom && components > 3))) {
                 value = FALSE;
                 break;
             }
@@ -655,9 +665,9 @@ static gboolean declarations(ParseSession* session,
                 return FALSE;
             list->count++;
         }
-        else if (brace_after)
+        else if (nested_rules && brace_after)
             frame.at = brace_after;
-        else if (!no_more_blocks && frame.at < frame.after) {
+        else if (nested_rules && !no_more_blocks && frame.at < frame.after) {
             /* An invalid declaration may start a nested qualified rule
              * whose block follows a semicolon. Search the remaining suffix
              * once; absent a block, resume just after this declaration. */
@@ -703,13 +713,11 @@ static gboolean value_piece(PropertyText* value, const void* bytes, size_t lengt
     return TRUE;
 }
 
-static gboolean property_text(ParseSession* session,
-                              SheetTokens* tokens,
-                              lxa2_span source,
-                              const Declaration* decl,
-                              PropertyText* value) {
-    value->text = value->short_text;
-    value->length = 0;
+static gboolean append_property_text(ParseSession* session,
+                                     SheetTokens* tokens,
+                                     lxa2_span source,
+                                     const Declaration* decl,
+                                     PropertyText* value) {
     size_t end = 0;
     for (size_t i = decl->first; i < decl->after; i++) {
         SheetToken token;
@@ -819,7 +827,7 @@ static gboolean emit_rule(ParseSession* session,
         ok = TRUE;
         goto done;
     }
-    if (!declarations(session, tokens, blocks, (RuleFrame){rule->end + 1, rule->body_after}, &list))
+    if (!declarations(session, tokens, blocks, (RuleFrame){rule->end + 1, rule->body_after}, TRUE, &list))
         goto done;
     if (list.count && !prepare_keys(session, tokens, rule, &commas, single, &single_length, &packed))
         goto done;
@@ -835,8 +843,10 @@ static gboolean emit_rule(ParseSession* session,
             goto done;
         if (session->document_order)
             *session->document_order = session->source_order;
+        value.text = value.short_text;
+        value.length = 0;
         if (!sheet_token(tokens, decl->name, &token, &name) || name.size == 0 || name.size > RSVG_MAX_CSS_SIZE ||
-            !property_text(session, tokens, source, decl, &value))
+            !append_property_text(session, tokens, source, decl, &value))
             goto done;
         g_autofree char* property = NULL;
         for (size_t at = 0; at < bytes;) {
@@ -854,8 +864,10 @@ static gboolean emit_rule(ParseSession* session,
                 session->engine->doc_retained = next_retained;
             else
                 session->new_user_retained = next_retained;
-            if (!property)
+            if (!property) {
                 property = g_strndup((const char*)name.data, name.size);
+                fold_property_name(property, name.size);
+            }
             rsvg_css_define_style(session->props, key, property, value.text, decl->important, session->source_order);
         }
     }
@@ -917,7 +929,47 @@ static gboolean walk(ParseSession* session, SheetTokens* tokens, Blocks* blocks,
     return TRUE;
 }
 
-static gboolean parse_sheet(ParseSession* session, const char* source, size_t length, unsigned depth) {
+/* Stage NUL-separated names and values until the entire attribute fits. The
+ * declaration offsets survive buffer growth. No rules or imports are run. */
+static gboolean inline_declarations(ParseSession* session, SheetTokens* sheet, Blocks* blocks, RsvgState* state) {
+    Declarations list = {.rest = {session, sizeof(Declaration)}};
+    PropertyText packed = {.overflow = {session, 1}};
+    packed.text = packed.short_text;
+    gboolean ok = FALSE;
+    if (!declarations(session, sheet, blocks, (RuleFrame){0, blocks->end}, FALSE, &list))
+        goto done;
+    for (size_t i = 0; i < list.count; i++) {
+        Declaration* d = i ? entry_at(&list.rest, i - 1) : &list.first;
+        SheetToken token;
+        lxa2_span name;
+        if (!sheet_token(sheet, d->name, &token, &name))
+            goto done;
+        d->name = packed.length;
+        if (!value_piece(&packed, name.data, name.size) || !value_piece(&packed, "", 1))
+            goto done;
+        fold_property_name(packed.text + d->name, name.size);
+        size_t value = packed.length;
+        if (!append_property_text(session, sheet, sheet->source, d, &packed) || !value_piece(&packed, "", 1))
+            goto done;
+        d->first = value;
+    }
+    for (size_t i = 0; i < list.count; i++) {
+        const Declaration* d = i ? entry_at(&list.rest, i - 1) : &list.first;
+        rsvg_parse_style_pair(session->engine->ctx, state, packed.text + d->name, packed.text + d->first, d->important,
+                              RSVG_STYLE_ORIGIN_AUTHOR);
+    }
+    ok = TRUE;
+done:
+    drop(&packed.overflow);
+    drop(&list.rest);
+    return ok;
+}
+
+static gboolean parse_css(ParseSession* session,
+                          const char* source,
+                          size_t length,
+                          unsigned depth,
+                          RsvgState* inline_state) {
     Blocks blocks = {.entries = {session, sizeof(Block)}};
     lxa2_span bytes = {(const uint8_t*)source, length};
     SheetTokens sheet = {.source = bytes, .entries = {session, sizeof(SheetToken)}, .decoded = {session, 1}};
@@ -928,11 +980,31 @@ static gboolean parse_sheet(ParseSession* session, const char* source, size_t le
      * One unit per input byte pays for validation/scanning, including comments. */
     session->work_left += 127 * length;
     gboolean ok = lxa2_css_scan(bytes, RSVG_MAX_CSS_SIZE, collect_token, &sheet) == LXA2_OK &&
-                  index_blocks(session, &sheet, &blocks) && walk(session, &sheet, &blocks, bytes, depth);
+                  index_blocks(session, &sheet, &blocks);
+    if (ok)
+        ok = inline_state ? inline_declarations(session, &sheet, &blocks, inline_state)
+                          : walk(session, &sheet, &blocks, bytes, depth);
     drop(&blocks.entries);
     drop(&sheet.entries);
     drop(&sheet.decoded);
     return ok;
+}
+
+static gboolean parse_sheet(ParseSession* session, const char* source, size_t length, unsigned depth) {
+    return parse_css(session, source, length, depth, NULL);
+}
+
+gboolean rsvg_css_parse_inline(RsvgCssEngine* engine, RsvgState* state, const char* str) {
+    if (!*str)
+        return TRUE;
+    ParseSession session = {.engine = engine,
+                            .input_left = RSVG_MAX_CSS_SIZE,
+                            .memory_left = CSS_MEMORY_LIMIT,
+                            .work_left = 1000000,
+                            .tokens_left = 2000000};
+    if (!take(&session.memory_left, engine->doc_retained) || !take(&session.memory_left, engine->user_retained))
+        return FALSE;
+    return parse_css(&session, str, strlen(str), 0, state);
 }
 
 gboolean rsvg_css_engine_parse_into_props(RsvgCssEngine* engine,

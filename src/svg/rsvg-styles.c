@@ -698,7 +698,7 @@ void rsvg_parse_style_pair(RsvgHandle* ctx,
         state->has_font_size = TRUE;
     }
     else if (g_str_equal(name, "font-family")) {
-        char* save = g_strdup(rsvg_css_parse_font_family(value, &state->has_font_family));
+        char* save = rsvg_css_parse_font_family(value, &state->has_font_family);
         g_free(state->font_family);
         state->font_family = save;
     }
@@ -997,76 +997,6 @@ void rsvg_parse_style_pairs(RsvgHandle* ctx, RsvgState* state, RsvgPropertyBag* 
         state->cond_true = cond_true;
         state->has_cond = has_cond;
     }
-}
-
-static gboolean parse_style_value(const gchar* string, gchar** value, gboolean* important) {
-    gchar** strings;
-
-    strings = g_strsplit(string, "!", 2);
-
-    if (strings == NULL || strings[0] == NULL) {
-        g_strfreev(strings);
-        return FALSE;
-    }
-
-    if (strings[1] != NULL && strings[2] == NULL && g_str_equal(g_strstrip(strings[1]), "important")) {
-        *important = TRUE;
-    }
-    else {
-        *important = FALSE;
-    }
-
-    *value = g_strdup(g_strstrip(strings[0]));
-
-    g_strfreev(strings);
-
-    return TRUE;
-}
-
-/* Split a CSS2 style into individual style arguments, setting attributes
-   in the SVG context.
-
-   It's known that this is _way_ out of spec. A more complete CSS2
-   implementation will happen later.
-*/
-void rsvg_parse_style(RsvgHandle* ctx, RsvgState* state, const char* str) {
-    gchar** styles;
-    guint i;
-
-    styles = g_strsplit(str, ";", -1);
-    for (i = 0; i < g_strv_length(styles); i++) {
-        gchar** values;
-        values = g_strsplit(styles[i], ":", 2);
-        if (!values)
-            continue;
-
-        if (g_strv_length(values) == 2) {
-            gboolean important;
-            gchar* style_value = NULL;
-            gchar* first_value = values[0];
-            gchar* second_value = values[1];
-            gchar** split_list;
-
-            /* Just remove single quotes in a trivial way.  No handling for any
-             * special character inside the quotes is done.  This relates
-             * especially to font-family names but cases with special characters
-             * are rare.
-             *
-             * We need a real CSS parser, sigh.
-             */
-            split_list = g_strsplit(second_value, "'", -1);
-            second_value = g_strjoinv(NULL, split_list);
-            g_strfreev(split_list);
-
-            if (parse_style_value(second_value, &style_value, &important))
-                rsvg_parse_style_pair(ctx, state, g_strstrip(first_value), style_value, important,
-                                      RSVG_STYLE_ORIGIN_AUTHOR);
-            g_free(style_value);
-            g_free(second_value);
-        }
-        g_strfreev(values);
-    }
-    g_strfreev(styles);
 }
 
 /* Parse an SVG transform string into an affine matrix. Reference: SVG

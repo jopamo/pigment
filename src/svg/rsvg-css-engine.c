@@ -267,12 +267,12 @@ void rsvg_css_engine_apply_styles(RsvgCssEngine* engine,
     if (atts != NULL && rsvg_property_bag_size(atts) > 0) {
         const char* value;
 
-        if ((value = rsvg_property_bag_lookup(atts, "style")) != NULL)
-            rsvg_parse_style(engine->ctx, state, value);
+        if ((value = rsvg_property_bag_lookup(atts, "style")) != NULL && !rsvg_css_parse_inline(engine, state, value))
+            g_warning("Inline style exceeds CSS parser limits");
         if ((value = rsvg_property_bag_lookup(atts, "transform")) != NULL)
             rsvg_parse_transform_attr(engine->ctx, state, value);
     }
-    else if (node != NULL && node->style_attr != NULL) {
-        rsvg_parse_style(engine->ctx, state, node->style_attr);
+    else if (node != NULL && node->style_attr != NULL && !rsvg_css_parse_inline(engine, state, node->style_attr)) {
+        g_warning("Inline style exceeds CSS parser limits");
     }
 }

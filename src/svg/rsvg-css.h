@@ -86,7 +86,7 @@ PangoWeight rsvg_css_parse_font_weight(const char* str, gboolean* inherit);
 G_GNUC_INTERNAL
 PangoStretch rsvg_css_parse_font_stretch(const char* str, gboolean* inherit);
 G_GNUC_INTERNAL
-const char* rsvg_css_parse_font_family(const char* str, gboolean* inherit);
+char* rsvg_css_parse_font_family(const char* str, gboolean* inherit);
 G_GNUC_INTERNAL
 RsvgViewBox rsvg_css_parse_vbox(const char* vbox);
 G_GNUC_INTERNAL

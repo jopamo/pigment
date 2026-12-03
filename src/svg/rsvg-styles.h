@@ -202,8 +202,6 @@ void rsvg_state_free_all(RsvgState* state);
 G_GNUC_INTERNAL
 void rsvg_parse_style_pairs(RsvgHandle* ctx, RsvgState* state, RsvgPropertyBag* atts);
 G_GNUC_INTERNAL
-void rsvg_parse_style(RsvgHandle* ctx, RsvgState* state, const char* str);
-G_GNUC_INTERNAL
 void rsvg_parse_style_attrs(RsvgHandle* ctx,
                             RsvgState* state,
                             const char* tag,
