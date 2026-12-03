@@ -20,6 +20,7 @@
 
 /* Maximum number of codes */
 #define MAX_CODES (1 << LZW_CODE_MAX)
+G_STATIC_ASSERT(MAX_CODES <= G_MAXUINT16);
 
 typedef struct {
     /* Last index this code represents */
@@ -46,6 +47,8 @@ struct _LZWDecoder {
     int clear_code;
     int eoi_code;
     LZWCode code_table[MAX_CODES];
+    /* Kept separate so each link followed during expansion still occupies four bytes. */
+    guint16 lengths[MAX_CODES];
     int code_table_size;
 
     /* Current code being assembled */
@@ -63,37 +66,26 @@ static void add_code(LZWDecoder* self, int code) {
     entry->index = self->code_table[code].first;
     entry->first = self->code_table[self->last_code].first;
     entry->extends = self->last_code;
+    /* A phrase extends an older slot by one index, so its length is at most MAX_CODES. */
+    self->lengths[self->code_table_size] = self->lengths[self->last_code] + 1;
     self->code_table_size++;
 }
 
 static gsize write_indexes(LZWDecoder* self, guint8* output, gsize output_length) {
-    int c;
-    gsize index_count = 1, offset;
+    int c = self->code;
+    gsize length = self->lengths[c];
+    gsize count = MIN(length, output_length);
 
-    /* Ignore invalid codeword */
-    if (self->code >= self->code_table_size)
-        return 0;
-
-    /* Work out how many indexes this code represents... */
-    c = self->code;
-    while (self->code_table[c].extends != self->eoi_code) {
+    /* Discard any suffix that falls beyond the destination before writing the prefix. */
+    while (length > count) {
         c = self->code_table[c].extends;
-        index_count++;
+        length--;
     }
-
-    /* ...then write the indexes in backwards */
-    c = self->code;
-    offset = index_count - 1;
-    while (TRUE) {
-        if (offset < output_length)
-            output[offset] = self->code_table[c].index;
-
-        if (self->code_table[c].extends == self->eoi_code)
-            return index_count;
-
+    while (length != 0) {
+        output[--length] = self->code_table[c].index;
         c = self->code_table[c].extends;
-        offset--;
     }
+    return count;
 }
 
 void lzw_decoder_class_init(LZWDecoderClass* klass) {}
@@ -118,6 +110,7 @@ LZWDecoder* lzw_decoder_new(guint8 code_size) {
     for (i = 0; i <= self->eoi_code; i++) {
         self->code_table[i].index = i;
         self->code_table[i].first = i;
+        self->lengths[i] = 1;
         self->code_table[i].extends = self->eoi_code;
         self->code_table_size++;
     }
