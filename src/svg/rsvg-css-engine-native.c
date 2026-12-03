@@ -446,9 +446,9 @@ static gboolean selector_key(ParseSession* session,
         }
         started = TRUE;
     }
-    if (!started || dot || (universal && (parts[1].size || parts[2].size)))
+    if (!started || dot)
         return TRUE;
-    if (universal) {
+    if (universal && !parts[1].size && !parts[2].size) {
         memcpy(key, "*", 2);
         *length = 1;
         return TRUE;
@@ -771,6 +771,33 @@ static gboolean property_text(ParseSession* session,
     return TRUE;
 }
 
+/* Prepare the keys once, not once per declaration. The common single key
+ * stays on the stack. Comma lists pack only usable NUL-terminated keys into
+ * session-charged scratch; offsets remain valid if the allocation moves. */
+static gboolean prepare_keys(ParseSession* session,
+                             SheetTokens* tokens,
+                             const SheetRule* rule,
+                             const Scratch* commas,
+                             char single[RSVG_MAX_CSS_SELECTOR_LENGTH + 1],
+                             size_t* single_length,
+                             Scratch* packed) {
+    size_t first = rule->first;
+    for (size_t i = 0; i <= commas->count; i++) {
+        size_t after = i == commas->count ? rule->end : ((const size_t*)commas->data)[i];
+        if (!selector_key(session, tokens, first, after, single, single_length))
+            return FALSE;
+        first = after + 1;
+        if (commas->count && *single_length) {
+            size_t bytes = *single_length + 1;
+            if (!reserve(packed, packed->count + bytes))
+                return FALSE;
+            memcpy(packed->data + packed->count, single, bytes);
+            packed->count += bytes;
+        }
+    }
+    return TRUE;
+}
+
 static gboolean emit_rule(ParseSession* session,
                           SheetTokens* tokens,
                           Blocks* blocks,
@@ -780,7 +807,9 @@ static gboolean emit_rule(ParseSession* session,
     Scratch commas = {session, sizeof(size_t)};
     size_t selector_count = rule->first < rule->end;
     PropertyText value = {.overflow = {session, 1}};
-    char key[RSVG_MAX_CSS_SELECTOR_LENGTH + 1];
+    char single[RSVG_MAX_CSS_SELECTOR_LENGTH + 1];
+    size_t single_length = 0;
+    Scratch packed = {session, 1};
     gboolean ok = FALSE;
     if (++session->rules > RSVG_MAX_CSS_RULES)
         return FALSE;
@@ -792,6 +821,9 @@ static gboolean emit_rule(ParseSession* session,
     }
     if (!declarations(session, tokens, blocks, (RuleFrame){rule->end + 1, rule->body_after}, &list))
         goto done;
+    if (list.count && !prepare_keys(session, tokens, rule, &commas, single, &single_length, &packed))
+        goto done;
+    size_t bytes = commas.count ? packed.count : (single_length ? single_length + 1 : 0);
     for (size_t d = 0; d < list.count; d++) {
         void* slot = &list.first;
         if (d && !(slot = entry_at(&list.rest, d - 1)))
@@ -806,20 +838,11 @@ static gboolean emit_rule(ParseSession* session,
         if (!sheet_token(tokens, decl->name, &token, &name) || name.size == 0 || name.size > RSVG_MAX_CSS_SIZE ||
             !property_text(session, tokens, source, decl, &value))
             goto done;
-        size_t first = rule->first;
-        for (size_t s = 0; s < selector_count; s++) {
-            size_t key_length, after = rule->end;
-            if (s + 1 < selector_count) {
-                void* position;
-                if (!(position = entry_at(&commas, s)))
-                    goto done;
-                after = *(const size_t*)position;
-            }
-            if (!selector_key(session, tokens, first, after, key, &key_length))
-                goto done;
-            first = after + 1;
-            if (!key_length)
-                continue;
+        g_autofree char* property = NULL;
+        for (size_t at = 0; at < bytes;) {
+            const char* key = commas.count ? (const char*)packed.data + at : single;
+            size_t key_length = commas.count ? strlen(key) : single_length;
+            at += key_length + 1;
             /* Estimate retained hash/strings overhead before publishing. */
             size_t charge, next_retained;
             size_t current = session->document_sheet ? session->engine->doc_retained : session->new_user_retained;
@@ -831,13 +854,14 @@ static gboolean emit_rule(ParseSession* session,
                 session->engine->doc_retained = next_retained;
             else
                 session->new_user_retained = next_retained;
-            char* property = g_strndup((const char*)name.data, name.size);
+            if (!property)
+                property = g_strndup((const char*)name.data, name.size);
             rsvg_css_define_style(session->props, key, property, value.text, decl->important, session->source_order);
-            g_free(property);
         }
     }
     ok = TRUE;
 done:
+    drop(&packed);
     drop(&value.overflow);
     drop(&list.rest);
     drop(&commas);
