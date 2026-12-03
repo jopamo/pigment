@@ -93,14 +93,13 @@ struct _GdkPixbufGifAnimIter {
     GdkPixbufGifAnim* gif_anim;
 
     GTimeVal start_time;
-    GTimeVal current_time;
 
     /* Time in milliseconds into this run of the animation */
     gint position;
 
     GdkPixbufFrame* current_frame;
 
-    gint first_loop_slowness;
+    guint64 first_loop_slowness;
 };
 G_GNUC_END_IGNORE_DEPRECATIONS
 

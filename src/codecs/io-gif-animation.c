@@ -140,7 +140,6 @@ static GdkPixbufAnimationIter* gdk_pixbuf_gif_anim_get_iter(GdkPixbufAnimation* 
     iter_restart(iter);
 
     iter->start_time = *start_time;
-    iter->current_time = *start_time;
     iter->first_loop_slowness = 0;
 
     return GDK_PIXBUF_ANIMATION_ITER(iter);
@@ -183,34 +182,31 @@ static void gdk_pixbuf_gif_anim_iter_finalize(GObject* object) {
 
 G_GNUC_BEGIN_IGNORE_DEPRECATIONS
 static gboolean gdk_pixbuf_gif_anim_iter_advance(GdkPixbufAnimationIter* anim_iter, const GTimeVal* current_time) {
-    GdkPixbufGifAnimIter* iter;
-    gint elapsed;
-    gint loop;
-    GdkPixbufFrame* tmp;
-    GdkPixbufFrame* old;
+    GdkPixbufGifAnimIter* iter = GDK_PIXBUF_GIF_ANIM_ITER(anim_iter);
+    GdkPixbufFrame* old = iter->current_frame;
+    GdkPixbufFrame* frame = NULL;
+    guint64 elapsed = 0;
+    guint duration = iter->gif_anim->total_time;
 
-    iter = GDK_PIXBUF_GIF_ANIM_ITER(anim_iter);
-
-    iter->current_time = *current_time;
-
-    /* We use milliseconds for all times */
-    elapsed = (((iter->current_time.tv_sec - iter->start_time.tv_sec) * G_USEC_PER_SEC + iter->current_time.tv_usec -
-                iter->start_time.tv_usec)) /
-              1000;
-
-    if (elapsed < 0) {
-        /* Try to compensate; probably the system clock
-         * was set backwards
-         */
-        iter->start_time = iter->current_time;
-        elapsed = 0;
+    if (current_time->tv_sec < iter->start_time.tv_sec ||
+        (current_time->tv_sec == iter->start_time.tv_sec && current_time->tv_usec < iter->start_time.tv_usec)) {
+        iter->start_time = *current_time;
+        iter->first_loop_slowness = 0;
+    }
+    else {
+        /* Borrow before converting to milliseconds so a partial millisecond rounds down. */
+        guint64 seconds = (guint64)current_time->tv_sec - (guint64)iter->start_time.tv_sec;
+        guint64 usec = current_time->tv_usec;
+        if (current_time->tv_usec < iter->start_time.tv_usec) {
+            seconds--;
+            usec += G_USEC_PER_SEC;
+        }
+        usec -= iter->start_time.tv_usec;
+        if (!g_uint64_checked_mul(&elapsed, seconds, 1000) || !g_uint64_checked_add(&elapsed, elapsed, usec / 1000))
+            elapsed = G_MAXUINT64;
     }
 
-    g_assert(iter->gif_anim->total_time > 0);
-
-    /* See how many times we've already played the full animation,
-     * and subtract time for that.
-     */
+    g_assert(duration > 0);
 
     /* If current_frame is NULL at this point, we have loaded the
      * animation from a source which fell behind the speed of the
@@ -218,31 +214,18 @@ static gboolean gdk_pixbuf_gif_anim_iter_advance(GdkPixbufAnimationIter* anim_it
      * to this and correct the position calculation in order to not
      * jump in the middle of the second loop.
      */
-    if (iter->current_frame == NULL)
-        iter->first_loop_slowness = MAX(0, elapsed - iter->gif_anim->total_time);
+    if (old == NULL)
+        iter->first_loop_slowness = elapsed - MIN(elapsed, duration);
+    elapsed -= MIN(elapsed, iter->first_loop_slowness);
+    iter->position = elapsed % duration;
 
-    loop = (elapsed - iter->first_loop_slowness) / iter->gif_anim->total_time;
-    elapsed = (elapsed - iter->first_loop_slowness) % iter->gif_anim->total_time;
-
-    iter->position = elapsed;
-
-    /* Now move to the proper frame */
-    if (iter->gif_anim->loop == 0 || loop < iter->gif_anim->loop)
-        tmp = iter->gif_anim->first_frame;
-    else
-        tmp = NULL;
-    while (tmp != NULL) {
-        if (iter->position >= tmp->elapsed && iter->position < (tmp->elapsed + tmp->delay_time))
-            break;
-
-        tmp = tmp->next;
+    if (iter->gif_anim->loop == 0 || elapsed / duration < (guint)iter->gif_anim->loop) {
+        frame = old != NULL && old->elapsed <= iter->position ? old : iter->gif_anim->first_frame;
+        while (frame != NULL && iter->position >= frame->elapsed + frame->delay_time)
+            frame = frame->next;
     }
-
-    old = iter->current_frame;
-
-    iter->current_frame = tmp;
-
-    return iter->current_frame != old;
+    iter->current_frame = frame;
+    return frame != old;
 }
 G_GNUC_END_IGNORE_DEPRECATIONS
 
