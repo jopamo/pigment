@@ -146,6 +146,12 @@ typedef struct {
     gboolean active;
 } RsvgViewBox;
 
+/* An omitted viewBox establishes no transform. An explicit zero dimension
+ * disables painting its contents instead of creating a singular transform. */
+static inline gboolean rsvg_view_box_is_empty(const RsvgViewBox* box) {
+    return box->active && (box->rect.width == 0 || box->rect.height == 0);
+}
+
 /*Contextual information for the drawing phase*/
 
 struct RsvgDrawingCtx {

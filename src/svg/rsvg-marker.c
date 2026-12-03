@@ -114,7 +114,7 @@ static void rsvg_marker_render(const char* marker_name,
     if (self == NULL)
         return;
 
-    if (RSVG_NODE_TYPE(&self->super) != RSVG_NODE_TYPE_MARKER) {
+    if (RSVG_NODE_TYPE(&self->super) != RSVG_NODE_TYPE_MARKER || rsvg_view_box_is_empty(&self->vbox)) {
         rsvg_release_node(ctx, &self->super);
         return;
     }

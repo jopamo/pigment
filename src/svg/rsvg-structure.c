@@ -214,6 +214,10 @@ static void rsvg_node_use_draw(RsvgNode* self, RsvgDrawingCtx* ctx, int dominate
     else {
         RsvgNodeSymbol* symbol = (RsvgNodeSymbol*)child;
 
+        if (rsvg_view_box_is_empty(&symbol->vbox)) {
+            rsvg_release_node(ctx, child);
+            goto out;
+        }
         if (symbol->vbox.active) {
             rsvg_preserve_aspect_ratio(symbol->preserve_aspect_ratio, symbol->vbox.rect.width, symbol->vbox.rect.height,
                                        &w, &h, &x, &y);
@@ -276,6 +280,8 @@ static void rsvg_node_svg_draw(RsvgNode* self, RsvgDrawingCtx* ctx, int dominate
     nh = _rsvg_css_normalize_length(&sself->h, ctx, 'v');
 
     vbox = sself->vbox;
+    if (rsvg_view_box_is_empty(&vbox))
+        return;
     if (root_viewport) {
         nx = ny = 0;
         if (!measuring) {
@@ -421,7 +427,10 @@ static void rsvg_node_use_set_atts(RsvgNode* self, RsvgHandle* ctx, RsvgProperty
             id = value;
             rsvg_defs_register_name(ctx->priv->defs, value, &use->super);
         }
-        if ((value = rsvg_property_bag_lookup(atts, "xlink:href"))) {
+        value = rsvg_property_bag_lookup(atts, "href");
+        if (value == NULL)
+            value = rsvg_property_bag_lookup(atts, "xlink:href");
+        if (value != NULL) {
             g_free(use->link);
             use->link = g_strdup(value);
         }

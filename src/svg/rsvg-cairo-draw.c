@@ -194,6 +194,11 @@ static gboolean _set_source_rsvg_pattern(RsvgDrawingCtx* ctx,
     rsvg_pattern = &local_pattern;
     rsvg_pattern_fix_fallback(ctx, rsvg_pattern);
     cr_render = render->cr;
+    if (rsvg_view_box_is_empty(&rsvg_pattern->vbox)) {
+        /* A resolved but empty pattern is not a failed URL reference. */
+        cairo_set_source_rgba(cr_render, 0, 0, 0, 0);
+        return TRUE;
+    }
 
     matrix = rsvg_pattern->affine;
     if (cairo_matrix_invert(&matrix) != CAIRO_STATUS_SUCCESS)
