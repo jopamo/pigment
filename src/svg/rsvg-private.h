@@ -272,16 +272,15 @@ struct _RsvgNode {
     RsvgNode* parent;
     GPtrArray* children;
     RsvgNodeType type;
+    guint element_position; /* one-based, counting handler-only siblings too */
     char* name; /* owned */
     const char* id;
     const char* klass;
     const char* style_attr;
     const char** atts; /* packed name/value pairs; id, klass and style_attr borrow from here */
     guint has_style_info : 1;
-    guint first_element : 1;
-    guint last_element : 1;
-    guint has_element_child : 1;
-    guint last_element_slot; /* one-based child array slot, zero for a handler-only last child */
+    guint children_closed : 1;
+    guint element_children;
     void (*free)(RsvgNode* self);
     void (*draw)(RsvgNode* self, RsvgDrawingCtx* ctx, int dominate);
     void (*set_atts)(RsvgNode* self, RsvgHandle* ctx, RsvgPropertyBag*);

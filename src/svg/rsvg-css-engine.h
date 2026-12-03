@@ -35,6 +35,7 @@ typedef struct {
     GHashTable* atoms;
     GHashTable* attributes; /* optional name -> compiled predicates */
     struct _RsvgCssAtom* structural[RSVG_PSEUDO_COUNT]; /* borrowed from atoms */
+    GHashTable* exact[2];                               /* optional forward/reverse ordinal -> borrowed atom */
     unsigned kinds;
 } RsvgCssSheet;
 

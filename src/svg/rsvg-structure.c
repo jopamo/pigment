@@ -98,8 +98,8 @@ void _rsvg_node_init(RsvgNode* self, RsvgNodeType type) {
     self->style_attr = NULL;
     self->atts = NULL;
     self->has_style_info = 0;
-    self->first_element = self->last_element = self->has_element_child = 0;
-    self->last_element_slot = 0;
+    self->element_position = self->element_children = 0;
+    self->children_closed = FALSE;
     rsvg_state_init(self->state);
     self->free = _rsvg_node_free;
     self->draw = _rsvg_node_draw_nothing;
@@ -150,22 +150,14 @@ RsvgNode* rsvg_new_group(void) {
 void rsvg_pop_def_group(RsvgHandle* ctx) {
     g_assert(ctx->priv->currentnode != NULL);
     RsvgNode* parent = ctx->priv->currentnode;
-    /* Last/only cannot match provisionally: SAX-applied declarations can
-     * survive root-close restyling. Publish the edge only when it is final. */
-    if (parent->last_element_slot) {
-        RsvgNode* last = g_ptr_array_index(parent->children, parent->last_element_slot - 1);
-        last->last_element = TRUE;
-    }
+    /* Reverse positions are not stable while SAX can still append siblings. */
+    parent->children_closed = TRUE;
     ctx->priv->currentnode = parent->parent;
 }
 
 void rsvg_node_group_pack(RsvgNode* self, RsvgNode* child) {
     g_ptr_array_add(self->children, child);
     child->parent = self;
-    if (child->name) {
-        self->has_element_child = TRUE;
-        self->last_element_slot = self->children->len;
-    }
 }
 
 static void rsvg_node_use_draw(RsvgNode* self, RsvgDrawingCtx* ctx, int dominate) {

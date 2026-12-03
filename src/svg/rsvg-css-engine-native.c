@@ -508,6 +508,145 @@ static gboolean attribute_key(ParseSession* session,
     return TRUE;
 }
 
+/* CSS Syntax An+B consumes at most four non-space tokens. Keep their
+ * lexical boundaries: n +1 is valid, n 1 and + n are not. */
+typedef struct {
+    lxa2_css_kind kind;
+    guint delim;
+    lxa2_span number, name;
+    gboolean spaced;
+} AnbToken;
+
+static gboolean anb_integer(lxa2_span digits, int sign, gint32* out) {
+    if (!digits.size)
+        return FALSE;
+    guint32 value = 0, limit = (guint32)G_MAXINT32 + (sign < 0);
+    for (size_t i = 0; i < digits.size; i++) {
+        guint digit = (guint)digits.data[i] - '0';
+        if (digit > 9)
+            return FALSE; /* fractional and exponent spellings are not integers */
+        value = value > (limit - digit) / 10 ? limit : 10 * value + digit;
+    }
+    *out = sign < 0 ? -(gint64)value : value;
+    return TRUE;
+}
+
+static int anb_sign(lxa2_span* number) {
+    if (number->size && (*number->data == '+' || *number->data == '-')) {
+        number->size--;
+        return *number->data++ == '-' ? -1 : 1;
+    }
+    return 0;
+}
+
+static gboolean anb_formula(AnbToken* t, size_t count, gint32* a, gint32* b) {
+    if (!count)
+        return FALSE;
+    if (count == 1 && t->kind == LXA2_CSS_IDENT && (keyword(t->name, "odd") || keyword(t->name, "even"))) {
+        *a = 2;
+        *b = keyword(t->name, "odd");
+        return TRUE;
+    }
+    int sign = anb_sign(&t->number);
+    if (t->kind == LXA2_CSS_NUMBER)
+        return count == 1 && anb_integer(t->number, sign ? sign : 1, b);
+    gboolean plus = t->kind == LXA2_CSS_DELIM && t->delim == '+';
+    if (plus && (--count == 0 || (++t)->spaced))
+        return FALSE;
+    lxa2_span unit = t->name;
+    if (!plus && t->kind == LXA2_CSS_DIMENSION) {
+        if (!anb_integer(t->number, sign ? sign : 1, a))
+            return FALSE;
+    }
+    else if (t->kind == LXA2_CSS_IDENT) {
+        *a = 1;
+        if (!plus && unit.size && *unit.data == '-') {
+            unit.data++;
+            unit.size--;
+            *a = -1;
+        }
+    }
+    else
+        return FALSE;
+    if (!unit.size || (*unit.data != 'n' && *unit.data != 'N'))
+        return FALSE;
+    count--;
+    t++;
+    sign = 0;
+    if (unit.size > 1) {
+        if (unit.data[1] != '-')
+            return FALSE;
+        if (unit.size > 2)
+            return !count && anb_integer((lxa2_span){unit.data + 2, unit.size - 2}, -1, b);
+        sign = -1;
+    }
+    else if (!count)
+        return TRUE;
+    else if (t->kind == LXA2_CSS_DELIM && (t->delim == '+' || t->delim == '-')) {
+        sign = t->delim == '-' ? -1 : 1;
+        t++;
+        count--;
+    }
+    if (count != 1 || t->kind != LXA2_CSS_NUMBER)
+        return FALSE;
+    int explicit_sign = anb_sign(&t->number);
+    return (!!sign != !!explicit_sign) && anb_integer(t->number, sign ? sign : explicit_sign, b);
+}
+
+static gboolean position_key(ParseSession* session,
+                             SheetTokens* tokens,
+                             size_t* cursor,
+                             size_t after,
+                             char kind,
+                             size_t width,
+                             char* key,
+                             size_t* used,
+                             size_t* css_bytes,
+                             gboolean* valid) {
+    AnbToken parts[4];
+    size_t count = 0;
+    *valid = FALSE;
+    for (size_t at = *cursor + 1; at < after; at++) {
+        size_t start = at;
+        SheetToken t;
+        lxa2_span name;
+        if (!nonspace(session, tokens, &at, after, &t, &name))
+            return FALSE;
+        if (at == after)
+            break;
+        if (t.kind == LXA2_CSS_RIGHT_PAREN) {
+            gint32 a = 0, b = 0;
+            if (!anb_formula(parts, count, &a, &b))
+                break;
+            *valid = TRUE;
+            *cursor = at;
+            *css_bytes += width;
+            if (*css_bytes <= RSVG_MAX_CSS_SELECTOR_LENGTH) {
+                if (*used)
+                    key[(*used)++] = (char)RSVG_SELECTOR_SEPARATOR;
+                if (a) {
+                    key[(*used)++] = kind;
+                    *used += g_snprintf(key + *used, 24, "%d,%d", a, b);
+                }
+                else {
+                    key[(*used)++] = kind == '%' ? '=' : '?';
+                    *used += g_snprintf(key + *used, 12, "%d", b);
+                }
+            }
+            break;
+        }
+        if (count == G_N_ELEMENTS(parts))
+            break;
+        size_t prefix = t.kind == LXA2_CSS_DIMENSION ? t.detail : t.kind == LXA2_CSS_NUMBER ? t.length : 0;
+        if (t.kind != LXA2_CSS_IDENT && t.kind != LXA2_CSS_DIMENSION && t.kind != LXA2_CSS_NUMBER &&
+            t.kind != LXA2_CSS_DELIM)
+            break;
+        width += prefix + (t.kind == LXA2_CSS_DELIM ? 1 : t.kind == LXA2_CSS_NUMBER ? 0 : name.size);
+        parts[count++] = (AnbToken){t.kind, t.detail, {tokens->source.data + t.offset, prefix}, name, at != start};
+    }
+    return TRUE;
+}
+
 static gboolean selector_key(ParseSession* session,
                              SheetTokens* tokens,
                              size_t* cursor,
@@ -557,6 +696,19 @@ static gboolean selector_key(ParseSession* session,
                 return TRUE;
             if (!take(&session->work_left, 1) || !sheet_token(tokens, at, &t, &text))
                 return FALSE;
+            if (t.kind == LXA2_CSS_FUNCTION) {
+                char kind = keyword(text, "nth-child") ? '%' : keyword(text, "nth-last-child") ? '^' : 0;
+                gboolean valid;
+                if (!kind)
+                    return TRUE;
+                if (!position_key(session, tokens, &at, after, kind, text.size + 3, key, &used, &css_bytes, &valid))
+                    return FALSE;
+                if (!valid)
+                    return TRUE;
+                started = TRUE;
+                bare_universal = FALSE;
+                continue;
+            }
             if (t.kind != LXA2_CSS_IDENT)
                 return TRUE;
             guint n = 0;

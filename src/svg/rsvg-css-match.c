@@ -8,7 +8,12 @@
 
 typedef struct _Plan Plan;
 typedef struct _RsvgCssAtom {
-    Plan* subjects;
+    union {
+        Plan* subjects;
+        struct {
+            gint32 a, b;
+        } position; /* general progressions are tests, never anchors */
+    };
     char key[];
 } Atom;
 
@@ -19,11 +24,15 @@ struct _Plan {
     Atom* required[]; /* subject already matched */
 };
 
-enum { UNIVERSAL = 1, TAG = 2, CLASS = 4, ID = 8, ATTRIBUTE = 16, STRUCTURAL = 32 };
+enum { UNIVERSAL = 1, TAG = 2, CLASS = 4, ID = 8, ATTRIBUTE = 16, STRUCTURAL = 32, POSITION = 64, EXACT = 128 };
+
+static gboolean positional(const Atom* atom) {
+    return atom->key[0] == '%' || atom->key[0] == '^';
+}
 
 static void atom_free(gpointer data) {
     Atom* atom = data;
-    Plan* plan = atom->subjects;
+    Plan* plan = positional(atom) ? NULL : atom->subjects;
     while (plan) {
         Plan* next = plan->next;
         g_free(plan);
@@ -40,6 +49,8 @@ RsvgCssSheet* rsvg_css_sheet_new(void) {
 }
 
 void rsvg_css_sheet_free(RsvgCssSheet* sheet) {
+    g_clear_pointer(&sheet->exact[0], g_hash_table_destroy);
+    g_clear_pointer(&sheet->exact[1], g_hash_table_destroy);
     g_clear_pointer(&sheet->attributes, g_hash_table_destroy);
     g_hash_table_destroy(sheet->atoms);
     g_hash_table_destroy(sheet->declarations);
@@ -111,16 +122,16 @@ void rsvg_css_sheet_add_selector(RsvgCssSheet* sheet, const char* key, GHashTabl
         }
         memcpy(part, p, len);
         part[len] = 0;
-        guint kind = *p == '#'   ? ID
-                     : *p == '.' ? CLASS
-                     : *p == ':' ? TAG
-                     : *p == '[' ? ATTRIBUTE
-                     : *p == '!' ? STRUCTURAL
-                                 : UNIVERSAL;
+        guint kind = *p == '#'                  ? ID
+                     : *p == '.'                ? CLASS
+                     : *p == ':'                ? TAG
+                     : *p == '['                ? ATTRIBUTE
+                     : *p == '!'                ? STRUCTURAL
+                     : (*p == '%' || *p == '^') ? POSITION
+                     : (*p == '=' || *p == '?') ? EXACT
+                                                : UNIVERSAL;
         /* Nine bits per column: at most 256 simple selectors per column. */
-        specificity += kind == ID                                                   ? 1u << 18
-                       : (kind == CLASS || kind == ATTRIBUTE || kind == STRUCTURAL) ? 1u << 9
-                                                                                    : kind == TAG;
+        specificity += kind == ID ? 1u << 18 : kind == TAG ? 1 : kind == UNIVERSAL ? 0 : 1u << 9;
         sheet->kinds |= kind;
         Atom* atom = g_hash_table_lookup(sheet->atoms, part);
         if (!atom) {
@@ -132,12 +143,31 @@ void rsvg_css_sheet_add_selector(RsvgCssSheet* sheet, const char* key, GHashTabl
             atom->subjects = NULL;
             memcpy(atom->key, part, len + 1);
             g_hash_table_insert(sheet->atoms, atom->key, atom);
-            if (kind == ATTRIBUTE)
+            if (kind == POSITION) {
+                /* The parser emitted two canonical, clamped decimal integers. */
+                char* comma;
+                atom->position.a = g_ascii_strtoll(part + 1, &comma, 10);
+                atom->position.b = g_ascii_strtoll(comma + 1, NULL, 10);
+            }
+            else if (kind == EXACT) {
+                gint32 b = g_ascii_strtoll(part + 1, NULL, 10);
+                if (b > 0) {
+                    GHashTable** index = &sheet->exact[*p == '?'];
+                    if (!*index)
+                        *index = g_hash_table_new(g_direct_hash, g_direct_equal);
+                    g_hash_table_insert(*index, GUINT_TO_POINTER((guint)b), atom);
+                }
+            }
+            else if (kind == ATTRIBUTE)
                 index_attribute(sheet, atom, part);
             else if (kind == STRUCTURAL)
                 sheet->structural[part[1] - '0'] = atom;
         }
-        guint priority = kind == ATTRIBUTE ? CLASS : kind == STRUCTURAL ? TAG : kind;
+        guint priority = kind == EXACT        ? ID - 1
+                         : kind == ATTRIBUTE  ? CLASS
+                         : kind == STRUCTURAL ? TAG
+                         : kind == POSITION   ? 0
+                                              : kind;
         if (priority >= rank) {
             rank = priority;
             anchor = count;
@@ -148,7 +178,18 @@ void rsvg_css_sheet_add_selector(RsvgCssSheet* sheet, const char* key, GHashTabl
         p = end + 1;
     }
     Atom* subject = terms[anchor];
-    Plan* plan = g_malloc(sizeof(*plan) + (count - 1) * sizeof(Atom*));
+    /* A subject consisting solely of general progressions has no indexed
+     * term. Give these plans a universal anchor; #id:nth-child(...) stays on its ID bucket. */
+    if (!rank) {
+        subject = g_hash_table_lookup(sheet->atoms, "*");
+        if (!subject) {
+            subject = g_malloc0(sizeof(*subject) + 2);
+            memcpy(subject->key, "*", 2);
+            g_hash_table_insert(sheet->atoms, subject->key, subject);
+        }
+        sheet->kinds |= UNIVERSAL;
+    }
+    Plan* plan = g_malloc(sizeof(*plan) + (count - (rank != 0)) * sizeof(Atom*));
     plan->next = subject->subjects;
     plan->declarations = declarations;
     plan->specificity = specificity;
@@ -167,7 +208,7 @@ void rsvg_css_sheet_add_selector(RsvgCssSheet* sheet, const char* key, GHashTabl
  * cannot allocate storage proportional to the number of irrelevant names. */
 typedef struct {
     Atom* local[8];
-    guint count;
+    guint count, forward, reverse;
     GHashTable* overflow;
 } Present;
 
@@ -178,6 +219,19 @@ static gboolean contains(const Present* set, Atom* atom) {
         if (set->local[i] == atom)
             return TRUE;
     return FALSE;
+}
+
+static gboolean matches_term(const Present* set, Atom* term) {
+    if (!positional(term))
+        return contains(set, term);
+    guint position = term->key[0] == '%' ? set->forward : set->reverse;
+    if (!position)
+        return FALSE;
+    gint64 delta = (gint64)position - term->position.b;
+    gint32 a = term->position.a;
+    if (!delta)
+        return TRUE; /* the first term (n = 0) */
+    return (delta > 0 ? a > 0 : a < 0) && delta % a == 0;
 }
 
 static void record(Present* set, Atom* atom) {
@@ -272,15 +326,25 @@ static gboolean attribute_matches(const Predicate* test, const char* text, size_
 
 static void identify(const RsvgCssSheet* sheet, const RsvgNode* node, Present* set) {
     const char *tag = node->name, *klass = node->klass, *id = node->id;
-    if (sheet->kinds & STRUCTURAL) {
-        if (!node->parent)
-            record(set, sheet->structural[RSVG_PSEUDO_ROOT]);
-        if (node->first_element)
-            record(set, sheet->structural[RSVG_PSEUDO_FIRST]);
-        if (node->last_element) {
-            record(set, sheet->structural[RSVG_PSEUDO_LAST]);
-            if (node->first_element)
-                record(set, sheet->structural[RSVG_PSEUDO_ONLY]);
+    if (sheet->kinds & (POSITION | EXACT | STRUCTURAL)) {
+        set->forward = node->element_position;
+        set->reverse = !node->parent                   ? 1
+                       : node->parent->children_closed ? node->parent->element_children - set->forward + 1
+                                                       : 0;
+        if (sheet->exact[0])
+            record(set, g_hash_table_lookup(sheet->exact[0], GUINT_TO_POINTER(set->forward)));
+        if (sheet->exact[1] && set->reverse)
+            record(set, g_hash_table_lookup(sheet->exact[1], GUINT_TO_POINTER(set->reverse)));
+        if (sheet->kinds & STRUCTURAL) {
+            if (!node->parent)
+                record(set, sheet->structural[RSVG_PSEUDO_ROOT]);
+            if (set->forward == 1)
+                record(set, sheet->structural[RSVG_PSEUDO_FIRST]);
+            if (set->reverse == 1) {
+                record(set, sheet->structural[RSVG_PSEUDO_LAST]);
+                if (set->forward == 1)
+                    record(set, sheet->structural[RSVG_PSEUDO_ONLY]);
+            }
         }
     }
     if (sheet->attributes && node->atts) {
@@ -350,7 +414,7 @@ static gboolean matches_ancestry(Ancestors* ancestors, const Plan* plan) {
             if (!level)
                 return FALSE;
             Atom* term = plan->required[i];
-            if (!contains(level, term)) {
+            if (!matches_term(level, term)) {
                 if (!search)
                     return FALSE;
                 i = chain;
@@ -375,7 +439,7 @@ static gboolean matches_ancestry(Ancestors* ancestors, const Plan* plan) {
 static void collect(GArray** values, const Present* set, Atom* subject, RsvgStyleOrigin origin, Ancestors* ancestors) {
     for (Plan* plan = subject->subjects; plan; plan = plan->next) {
         guint i = 0;
-        while (i < plan->subject_count && contains(set, plan->required[i]))
+        while (i < plan->subject_count && matches_term(set, plan->required[i]))
             i++;
         if (i != plan->subject_count || (i < plan->count && !matches_ancestry(ancestors, plan)))
             continue;
