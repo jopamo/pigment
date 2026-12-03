@@ -114,7 +114,8 @@ struct _GifContext {
     GdkPixbufModulePreparedFunc prepared_func;
     GdkPixbufModuleUpdatedFunc updated_func;
     gpointer user_data;
-    GByteArray* buf;
+    guchar* input;
+    gsize input_pos, input_len, input_capacity;
 
     /* extension context */
     guchar extension_label;
@@ -131,8 +132,7 @@ struct _GifContext {
     GError** error;
 };
 
-/* Returns TRUE if read is OK,
- * FALSE if more memory is needed. */
+/* A short progressive read leaves the cursor unchanged. */
 static gboolean gif_read(GifContext* context, guchar* buffer, size_t len) {
     gboolean retval;
     if (context->file) {
@@ -146,14 +146,13 @@ static gboolean gif_read(GifContext* context, guchar* buffer, size_t len) {
 
         return retval;
     }
-    else {
-        if (context->buf->len >= len) {
-            memcpy(buffer, context->buf->data, len);
-            g_byte_array_remove_range(context->buf, 0, len);
-            return TRUE;
-        }
+    if (len > context->input_len - context->input_pos)
+        return FALSE;
+    if (len != 0) {
+        memcpy(buffer, context->input + context->input_pos, len);
+        context->input_pos += len;
     }
-    return FALSE;
+    return TRUE;
 }
 
 /* Changes the stage to be GIF_GET_COLORMAP */
@@ -728,7 +727,6 @@ static GifContext* new_context(GdkPixbufModuleSizeFunc size_func,
     context->prepared_func = prepared_func;
     context->updated_func = updated_func;
     context->user_data = user_data;
-    context->buf = g_byte_array_new();
     context->animation->loop = 1;
     context->in_loop_extension = FALSE;
 
@@ -786,7 +784,6 @@ static GdkPixbuf* gdk_pixbuf__gif_image_load(FILE* file, GError** error) {
 out:
     g_object_unref(context->animation);
 
-    g_byte_array_unref(context->buf);
     g_free(context);
 
     return pixbuf;
@@ -835,7 +832,7 @@ static gboolean gdk_pixbuf__gif_image_stop_load(gpointer data, GError** error) {
 
     g_object_unref(context->animation);
 
-    g_byte_array_unref(context->buf);
+    g_free(context->input);
     g_free(context);
 
     return retval;
@@ -844,16 +841,40 @@ static gboolean gdk_pixbuf__gif_image_stop_load(gpointer data, GError** error) {
 static gboolean gdk_pixbuf__gif_image_load_increment(gpointer data, const guchar* buf, guint size, GError** error) {
     gint retval;
     GifContext* context = (GifContext*)data;
+    gsize unread = context->input_len - context->input_pos;
+    gsize needed;
 
+    if (context->state == GIF_DONE)
+        return TRUE;
+    if (!g_size_checked_add(&needed, unread, size))
+        goto no_memory;
+    if (needed > context->input_capacity) {
+        /* Leave room for a full GIF sub-block when writes are small. */
+        gsize capacity = MAX(needed, 255);
+        guchar* input = g_try_realloc(context->input, capacity);
+        if (input == NULL)
+            goto no_memory;
+        context->input = input;
+        context->input_capacity = capacity;
+    }
+    if (unread && context->input_pos)
+        memmove(context->input, context->input + context->input_pos, unread);
+    if (size)
+        memcpy(context->input + unread, buf, size);
+    context->input_pos = 0;
+    context->input_len = needed;
     context->error = error;
-
-    g_byte_array_append(context->buf, buf, size);
-
     retval = gif_main_loop(context);
-    if (retval == -2)
-        return FALSE;
+    if (context->state == GIF_DONE) {
+        g_clear_pointer(&context->input, g_free);
+        context->input_pos = context->input_len = context->input_capacity = 0;
+    }
+    return retval != -2;
 
-    return TRUE;
+no_memory:
+    g_set_error_literal(error, GDK_PIXBUF_ERROR, GDK_PIXBUF_ERROR_INSUFFICIENT_MEMORY,
+                        "Not enough memory to load GIF file");
+    return FALSE;
 }
 
 static GdkPixbufAnimation* gdk_pixbuf__gif_image_load_animation(FILE* file, GError** error) {
@@ -890,7 +911,6 @@ static GdkPixbufAnimation* gdk_pixbuf__gif_image_load_animation(FILE* file, GErr
     if (context->error && *(context->error))
         g_print("%s\n", (*(context->error))->message);
 
-    g_byte_array_unref(context->buf);
     g_free(context);
     return animation;
 }
