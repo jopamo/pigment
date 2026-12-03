@@ -296,53 +296,64 @@ static void dispose_frame(GdkPixbufGifAnim* anim) {
     }
 }
 
+/* Indices arrive in pass order; a progressive update can end mid-row. */
+static void paint_rows(const GdkPixbufFrame* frame,
+                       const guint8* indices,
+                       gsize remaining,
+                       guchar* pixels,
+                       gsize stride,
+                       int width,
+                       int height) {
+    static const int starts[] = {0, 4, 2, 1};
+    static const int steps[] = {8, 8, 4, 2};
+    if (width == 0 || height == 0)
+        return;
+
+    for (int pass = 0; pass < (frame->interlace ? 4 : 1); pass++) {
+        int step = frame->interlace ? steps[pass] : 1;
+        for (int row = starts[pass]; row < frame->height && remaining != 0; row += step) {
+            gsize count = MIN(remaining, frame->width);
+            if (row < height) {
+                guchar* dest = pixels + (frame->y_offset + row) * stride + frame->x_offset * 4;
+                gsize visible = MIN(count, (gsize)width);
+                for (gsize x = 0; x < visible; x++, dest += 4) {
+                    guint8 index = indices[x];
+                    if (index != frame->transparent_index) {
+                        memcpy(dest, frame->color_map + index * 3, 3);
+                        dest[3] = 255;
+                    }
+                }
+            }
+            indices += count;
+            remaining -= count;
+        }
+    }
+}
+
 static gboolean composite_frame(GdkPixbufGifAnim* anim, GdkPixbufFrame* frame, gboolean reset) {
     LZWDecoder* lzw_decoder = NULL;
     guint8* index_buffer = NULL;
-    gsize capacity, canvas_size, n_indexes, i;
+    gsize capacity, canvas_size, n_indexes;
+    gsize stride = gdk_pixbuf_get_rowstride(anim->last_frame_data);
+    int width = MIN(frame->width, MAX(0, anim->width - frame->x_offset));
+    int height = MIN(frame->height, MAX(0, anim->height - frame->y_offset));
     gboolean success = FALSE;
     GdkPixbuf* revert_data = NULL;
-    guint16* interlace_rows = NULL;
-    guchar* pixels;
 
     if (!g_size_checked_mul(&capacity, frame->width, frame->height) ||
-        !g_size_checked_mul(&canvas_size, gdk_pixbuf_get_rowstride(anim->last_frame_data), anim->height))
+        !g_size_checked_mul(&canvas_size, stride, anim->height))
         goto out;
 
     index_buffer = g_try_malloc_n(frame->width, frame->height);
     if (index_buffer == NULL)
         goto out;
-    interlace_rows = g_try_new(guint16, frame->height);
-    if (interlace_rows == NULL)
-        goto out;
 
-    if (frame->action == GDK_PIXBUF_FRAME_REVERT) {
-        int width = MIN(frame->width, MAX(0, anim->width - frame->x_offset));
-        int height = MIN(frame->height, MAX(0, anim->height - frame->y_offset));
-        if (width > 0 && height > 0) {
-            revert_data = gdk_pixbuf_new(GDK_COLORSPACE_RGB, TRUE, 8, width, height);
-            if (revert_data == NULL)
-                goto out;
-        }
+    if (frame->action == GDK_PIXBUF_FRAME_REVERT && width > 0 && height > 0) {
+        revert_data = gdk_pixbuf_new(GDK_COLORSPACE_RGB, TRUE, 8, width, height);
+        if (revert_data == NULL)
+            goto out;
     }
     lzw_decoder = lzw_decoder_new(frame->lzw_code_size + 1);
-    if (frame->interlace) {
-        int row, n = 0;
-        for (row = 0; row < frame->height; row += 8)
-            interlace_rows[n++] = row;
-        for (row = 4; row < frame->height; row += 8)
-            interlace_rows[n++] = row;
-        for (row = 2; row < frame->height; row += 4)
-            interlace_rows[n++] = row;
-        for (row = 1; row < frame->height; row += 2)
-            interlace_rows[n++] = row;
-    }
-    else {
-        int row;
-        for (row = 0; row < frame->height; row++)
-            interlace_rows[row] = row;
-    }
-
     n_indexes = lzw_decoder_feed(lzw_decoder, frame->lzw_data->data, frame->lzw_data->len, index_buffer, capacity);
     /* All fallible allocations precede changes to the cached frame. */
     if (reset)
@@ -353,28 +364,7 @@ static gboolean composite_frame(GdkPixbufGifAnim* anim, GdkPixbufFrame* frame, g
         gdk_pixbuf_copy_area(anim->last_frame_data, frame->x_offset, frame->y_offset, gdk_pixbuf_get_width(revert_data),
                              gdk_pixbuf_get_height(revert_data), revert_data, 0, 0);
 
-    pixels = gdk_pixbuf_get_pixels(anim->last_frame_data);
-    for (i = 0; i < n_indexes; i++) {
-        guint8 index = index_buffer[i];
-        guint x, y;
-        gsize offset;
-
-        if (index == frame->transparent_index)
-            continue;
-
-        x = i % frame->width + frame->x_offset;
-        y = interlace_rows[i / frame->width] + frame->y_offset;
-        if (x >= (guint)anim->width || y >= (guint)anim->height)
-            continue;
-
-        if (g_size_checked_mul(&offset, gdk_pixbuf_get_rowstride(anim->last_frame_data), y) &&
-            g_size_checked_add(&offset, offset, x * 4)) {
-            pixels[offset + 0] = frame->color_map[index * 3 + 0];
-            pixels[offset + 1] = frame->color_map[index * 3 + 1];
-            pixels[offset + 2] = frame->color_map[index * 3 + 2];
-            pixels[offset + 3] = 255;
-        }
-    }
+    paint_rows(frame, index_buffer, n_indexes, gdk_pixbuf_get_pixels(anim->last_frame_data), stride, width, height);
 
     g_clear_object(&anim->last_frame_revert_data);
     anim->last_frame_revert_data = revert_data;
@@ -386,7 +376,6 @@ out:
     if (lzw_decoder != NULL)
         g_object_unref(lzw_decoder);
     g_free(index_buffer);
-    g_free(interlace_rows);
     g_clear_object(&revert_data);
     return success;
 }
