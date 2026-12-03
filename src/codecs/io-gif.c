@@ -362,7 +362,12 @@ static int gif_get_lzw(GifContext* context) {
             return -2;
         }
 
-        context->frame = g_new0(GdkPixbufFrame, 1);
+        context->frame = g_try_malloc0(sizeof *context->frame);
+        if (context->frame == NULL) {
+            g_set_error_literal(context->error, GDK_PIXBUF_ERROR, GDK_PIXBUF_ERROR_INSUFFICIENT_MEMORY,
+                                "Not enough memory to load GIF file");
+            return -2;
+        }
 
         context->frame->lzw_data = g_byte_array_new();
         context->frame->lzw_code_size = context->lzw_set_code_size;
@@ -410,10 +415,14 @@ static int gif_get_lzw(GifContext* context) {
                 break;
         }
 
-        context->animation->frames = g_list_append(context->animation->frames, context->frame);
+        if (context->animation->tail_frame != NULL)
+            context->animation->tail_frame->next = context->frame;
+        else
+            context->animation->first_frame = context->frame;
+        context->animation->tail_frame = context->frame;
 
         /* Notify when have first frame */
-        if (context->animation->frames->next == NULL) {
+        if (context->animation->first_frame == context->frame) {
             GdkPixbuf* pixbuf = gdk_pixbuf_animation_get_static_image(GDK_PIXBUF_ANIMATION(context->animation));
             if (pixbuf == NULL) {
                 g_set_error_literal(context->error, GDK_PIXBUF_ERROR, GDK_PIXBUF_ERROR_INSUFFICIENT_MEMORY,
@@ -433,7 +442,7 @@ static int gif_get_lzw(GifContext* context) {
             return retval;
 
         /* Notify frame update */
-        if ((retval != 0 || empty_block) && context->animation->frames->next == NULL) {
+        if ((retval != 0 || empty_block) && context->animation->first_frame == context->frame) {
             GdkPixbuf* pixbuf = gdk_pixbuf_animation_get_static_image(GDK_PIXBUF_ANIMATION(context->animation));
             if (pixbuf == NULL) {
                 g_set_error_literal(context->error, GDK_PIXBUF_ERROR, GDK_PIXBUF_ERROR_INSUFFICIENT_MEMORY,
@@ -763,7 +772,7 @@ static GdkPixbuf* gdk_pixbuf__gif_image_load(FILE* file, GError** error) {
     context->error = error;
 
     retval = gif_main_loop(context);
-    if (retval == -1 || context->animation->frames == NULL) {
+    if (retval == -1 || context->animation->first_frame == NULL) {
         if (context->error && *(context->error) == NULL)
             g_set_error_literal(context->error, GDK_PIXBUF_ERROR, GDK_PIXBUF_ERROR_CORRUPT_IMAGE,
                                 "GIF file was missing some data (perhaps it was truncated somehow?)");
@@ -777,7 +786,7 @@ static GdkPixbuf* gdk_pixbuf__gif_image_load(FILE* file, GError** error) {
 
     if (pixbuf)
         g_object_ref(pixbuf);
-    else if (context->animation->frames != NULL && (error == NULL || *error == NULL))
+    else if (context->animation->first_frame != NULL && (error == NULL || *error == NULL))
         g_set_error_literal(error, GDK_PIXBUF_ERROR, GDK_PIXBUF_ERROR_INSUFFICIENT_MEMORY,
                             "Not enough memory to load GIF file");
 
@@ -817,7 +826,7 @@ static gboolean gdk_pixbuf__gif_image_stop_load(gpointer data, GError** error) {
     GifContext* context = (GifContext*)data;
     gboolean retval = TRUE;
 
-    if (context->animation->frames == NULL) {
+    if (context->animation->first_frame == NULL) {
         g_set_error_literal(error, GDK_PIXBUF_ERROR, GDK_PIXBUF_ERROR_CORRUPT_IMAGE,
                             "GIF image was truncated or incomplete.");
 
@@ -894,7 +903,7 @@ static GdkPixbufAnimation* gdk_pixbuf__gif_image_load_animation(FILE* file, GErr
     context->error = error;
     context->file = file;
 
-    if (gif_main_loop(context) < 0 || context->animation->frames == NULL) {
+    if (gif_main_loop(context) < 0 || context->animation->first_frame == NULL) {
         if (context->error && *(context->error) == NULL)
             g_set_error_literal(context->error, GDK_PIXBUF_ERROR, GDK_PIXBUF_ERROR_CORRUPT_IMAGE,
                                 "GIF file was missing some data (perhaps it was truncated somehow?)");

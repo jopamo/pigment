@@ -58,8 +58,9 @@ struct _GdkPixbufGifAnim {
     /* Color map */
     guchar color_map[256 * 3];
 
-    /* List of GdkPixbufFrame structures */
-    GList* frames;
+    /* Frames in increasing elapsed-time order. */
+    GdkPixbufFrame* first_frame;
+    GdkPixbufFrame* tail_frame;
 
     /* bounding box size */
     int width, height;
@@ -97,7 +98,7 @@ struct _GdkPixbufGifAnimIter {
     /* Time in milliseconds into this run of the animation */
     gint position;
 
-    GList* current_frame;
+    GdkPixbufFrame* current_frame;
 
     gint first_loop_slowness;
 };
@@ -110,6 +111,8 @@ struct _GdkPixbufGifAnimIterClass {
 GType gdk_pixbuf_gif_anim_iter_get_type(void) G_GNUC_CONST;
 
 struct _GdkPixbufFrame {
+    GdkPixbufFrame* next;
+
     /* Compressed frame data */
     GByteArray* lzw_data;
     guint8 lzw_code_size;

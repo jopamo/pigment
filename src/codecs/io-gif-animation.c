@@ -57,18 +57,15 @@ static void gdk_pixbuf_gif_anim_class_init(GdkPixbufGifAnimClass* klass) {
 static void gdk_pixbuf_gif_anim_finalize(GObject* object) {
     GdkPixbufGifAnim* gif_anim = GDK_PIXBUF_GIF_ANIM(object);
 
-    GList* l;
-    GdkPixbufFrame* frame;
-
-    for (l = gif_anim->frames; l; l = l->next) {
-        frame = l->data;
+    GdkPixbufFrame* frame = gif_anim->first_frame;
+    while (frame != NULL) {
+        GdkPixbufFrame* next = frame->next;
         g_byte_array_unref(frame->lzw_data);
         if (frame->color_map_allocated)
             g_free(frame->color_map);
         g_free(frame);
+        frame = next;
     }
-
-    g_list_free(gif_anim->frames);
 
     if (gif_anim->last_frame_data != NULL)
         g_object_unref(gif_anim->last_frame_data);
@@ -85,7 +82,7 @@ static gboolean gdk_pixbuf_gif_anim_is_static_image(GdkPixbufAnimation* animatio
 
     gif_anim = GDK_PIXBUF_GIF_ANIM(animation);
 
-    return (gif_anim->frames != NULL && gif_anim->frames->next == NULL);
+    return (gif_anim->first_frame != NULL && gif_anim->first_frame->next == NULL);
 }
 
 G_GNUC_BEGIN_IGNORE_DEPRECATIONS
@@ -97,7 +94,7 @@ static GdkPixbuf* gdk_pixbuf_gif_anim_get_static_image(GdkPixbufAnimation* anima
 
     gif_anim = GDK_PIXBUF_GIF_ANIM(animation);
 
-    if (gif_anim->frames == NULL)
+    if (gif_anim->first_frame == NULL)
         return NULL;
 
     iter = gdk_pixbuf_gif_anim_get_iter(animation, &start_time);
@@ -127,7 +124,7 @@ static void iter_clear(GdkPixbufGifAnimIter* iter) {
 static void iter_restart(GdkPixbufGifAnimIter* iter) {
     iter_clear(iter);
 
-    iter->current_frame = iter->gif_anim->frames;
+    iter->current_frame = iter->gif_anim->first_frame;
 }
 
 G_GNUC_BEGIN_IGNORE_DEPRECATIONS
@@ -189,8 +186,8 @@ static gboolean gdk_pixbuf_gif_anim_iter_advance(GdkPixbufAnimationIter* anim_it
     GdkPixbufGifAnimIter* iter;
     gint elapsed;
     gint loop;
-    GList* tmp;
-    GList* old;
+    GdkPixbufFrame* tmp;
+    GdkPixbufFrame* old;
 
     iter = GDK_PIXBUF_GIF_ANIM_ITER(anim_iter);
 
@@ -231,13 +228,11 @@ static gboolean gdk_pixbuf_gif_anim_iter_advance(GdkPixbufAnimationIter* anim_it
 
     /* Now move to the proper frame */
     if (iter->gif_anim->loop == 0 || loop < iter->gif_anim->loop)
-        tmp = iter->gif_anim->frames;
+        tmp = iter->gif_anim->first_frame;
     else
         tmp = NULL;
     while (tmp != NULL) {
-        GdkPixbufFrame* frame = tmp->data;
-
-        if (iter->position >= frame->elapsed && iter->position < (frame->elapsed + frame->delay_time))
+        if (iter->position >= tmp->elapsed && iter->position < (tmp->elapsed + tmp->delay_time))
             break;
 
         tmp = tmp->next;
@@ -258,7 +253,7 @@ int gdk_pixbuf_gif_anim_iter_get_delay_time(GdkPixbufAnimationIter* anim_iter) {
     iter = GDK_PIXBUF_GIF_ANIM_ITER(anim_iter);
 
     if (iter->current_frame) {
-        frame = iter->current_frame->data;
+        frame = iter->current_frame;
 
         return frame->delay_time - (iter->position - frame->elapsed);
     }
@@ -399,45 +394,23 @@ out:
 GdkPixbuf* gdk_pixbuf_gif_anim_iter_get_pixbuf(GdkPixbufAnimationIter* anim_iter) {
     GdkPixbufGifAnimIter* iter = GDK_PIXBUF_GIF_ANIM_ITER(anim_iter);
     GdkPixbufGifAnim* anim = iter->gif_anim;
-    GdkPixbufFrame* requested_frame;
-    GList* link;
-    gboolean reset = anim->last_frame == NULL;
+    GdkPixbufFrame* requested_frame = iter->current_frame ? iter->current_frame : anim->tail_frame;
 
-    if (anim->frames == NULL)
+    if (requested_frame == NULL)
         return NULL;
 
-    if (iter->current_frame != NULL)
-        requested_frame = iter->current_frame->data;
-    else
-        requested_frame = g_list_last(anim->frames)->data;
-
-    /* Rebuild from the first frame when the requested frame precedes the cache. */
-    if (anim->last_frame != NULL) {
-        link = g_list_find(anim->frames, anim->last_frame);
-        while (link != NULL && link->data != requested_frame)
-            link = link->next;
-        if (link == NULL)
-            reset = TRUE;
-    }
-
-    /* If no rendered frame, render the first frame */
-    if (reset) {
+    /* Frame start times strictly increase, even when delays are clamped. */
+    if (anim->last_frame == NULL || requested_frame->elapsed < anim->last_frame->elapsed) {
         if (anim->last_frame_data == NULL)
             anim->last_frame_data = gdk_pixbuf_new(GDK_COLORSPACE_RGB, TRUE, 8, anim->width, anim->height);
         if (anim->last_frame_data == NULL)
             return NULL;
-        if (!composite_frame(anim, anim->frames->data, TRUE))
+        if (!composite_frame(anim, anim->first_frame, TRUE))
             return NULL;
     }
 
-    /* If the requested frame is already rendered, then no action required */
-    if (requested_frame == anim->last_frame)
-        return anim->last_frame_data;
-
-    /* Starting from the last rendered frame, render to the current frame */
-    for (link = g_list_find(anim->frames, anim->last_frame); link->next != NULL && link->data != requested_frame;
-         link = link->next) {
-        if (!composite_frame(anim, link->next->data, FALSE))
+    while (anim->last_frame != requested_frame) {
+        if (!composite_frame(anim, anim->last_frame->next, FALSE))
             return NULL;
     }
 
