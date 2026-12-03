@@ -299,8 +299,12 @@ static void paint_rows(const GdkPixbufFrame* frame,
                 for (gsize x = 0; x < visible; x++, dest += 4) {
                     guint8 index = indices[x];
                     if (index != frame->transparent_index) {
-                        memcpy(dest, frame->color_map + index * 3, 3);
-                        dest[3] = 255;
+                        /* The palette has a padding byte for index 255. Force
+                         * the fourth byte opaque regardless of host byte order. */
+                        guint32 rgba;
+                        memcpy(&rgba, frame->color_map + index * 3, sizeof rgba);
+                        rgba |= GUINT32_TO_BE(0xffu);
+                        memcpy(dest, &rgba, sizeof rgba);
                     }
                 }
             }

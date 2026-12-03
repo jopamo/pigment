@@ -55,8 +55,8 @@ struct _GdkPixbufGifAnim {
     /* Total length of animation */
     int total_time;
 
-    /* Color map */
-    guchar color_map[256 * 3];
+    /* Packed RGB, with one readable byte after the last triple. */
+    guchar color_map[256 * 3 + 1];
 
     /* Frames in increasing elapsed-time order. */
     GdkPixbufFrame* first_frame;
