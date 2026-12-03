@@ -289,9 +289,6 @@ static void paint_rows(const GdkPixbufFrame* frame,
                        int height) {
     static const int starts[] = {0, 4, 2, 1};
     static const int steps[] = {8, 8, 4, 2};
-    if (width == 0 || height == 0)
-        return;
-
     for (int pass = 0; pass < (frame->interlace ? 4 : 1); pass++) {
         int step = frame->interlace ? steps[pass] : 1;
         for (int row = starts[pass]; row < frame->height && remaining != 0; row += step) {
@@ -314,21 +311,15 @@ static void paint_rows(const GdkPixbufFrame* frame,
 }
 
 static gboolean composite_frame(GdkPixbufGifAnim* anim, GdkPixbufFrame* frame, gboolean reset) {
-    LZWDecoder* lzw_decoder = NULL;
     guint8* index_buffer = NULL;
-    gsize capacity, canvas_size, n_indexes;
+    gsize canvas_size, n_indexes = 0;
     gsize stride = gdk_pixbuf_get_rowstride(anim->last_frame_data);
     int width = MIN(frame->width, MAX(0, anim->width - frame->x_offset));
     int height = MIN(frame->height, MAX(0, anim->height - frame->y_offset));
     gboolean success = FALSE;
     GdkPixbuf* revert_data = NULL;
 
-    if (!g_size_checked_mul(&capacity, frame->width, frame->height) ||
-        !g_size_checked_mul(&canvas_size, stride, anim->height))
-        goto out;
-
-    index_buffer = g_try_malloc_n(frame->width, frame->height);
-    if (index_buffer == NULL)
+    if (!g_size_checked_mul(&canvas_size, stride, anim->height))
         goto out;
 
     if (frame->action == GDK_PIXBUF_FRAME_REVERT && width > 0 && height > 0) {
@@ -336,8 +327,21 @@ static gboolean composite_frame(GdkPixbufGifAnim* anim, GdkPixbufFrame* frame, g
         if (revert_data == NULL)
             goto out;
     }
-    lzw_decoder = lzw_decoder_new(frame->lzw_code_size + 1);
-    n_indexes = lzw_decoder_feed(lzw_decoder, frame->lzw_data, frame->lzw_length, index_buffer, capacity);
+    if (frame->lzw_length != 0 && width > 0 && height > 0) {
+        LZWDecoder* decoder;
+        gsize capacity;
+        /* Interlace passes can deliver visible rows late. Otherwise stop at the
+         * bottom of the canvas. Only the last decoded row may omit its suffix. */
+        if (!g_size_checked_mul(&capacity, frame->width, frame->interlace ? frame->height : height))
+            goto out;
+        capacity -= frame->width - width;
+        index_buffer = g_try_malloc(capacity);
+        if (index_buffer == NULL)
+            goto out;
+        decoder = lzw_decoder_new(frame->lzw_code_size + 1);
+        n_indexes = lzw_decoder_feed(decoder, frame->lzw_data, frame->lzw_length, index_buffer, capacity);
+        g_object_unref(decoder);
+    }
     /* All fallible allocations precede changes to the cached frame. */
     if (reset)
         memset(gdk_pixbuf_get_pixels(anim->last_frame_data), 0, canvas_size);
@@ -347,7 +351,8 @@ static gboolean composite_frame(GdkPixbufGifAnim* anim, GdkPixbufFrame* frame, g
         gdk_pixbuf_copy_area(anim->last_frame_data, frame->x_offset, frame->y_offset, gdk_pixbuf_get_width(revert_data),
                              gdk_pixbuf_get_height(revert_data), revert_data, 0, 0);
 
-    paint_rows(frame, index_buffer, n_indexes, gdk_pixbuf_get_pixels(anim->last_frame_data), stride, width, height);
+    if (n_indexes != 0)
+        paint_rows(frame, index_buffer, n_indexes, gdk_pixbuf_get_pixels(anim->last_frame_data), stride, width, height);
 
     g_clear_object(&anim->last_frame_revert_data);
     anim->last_frame_revert_data = revert_data;
@@ -356,8 +361,6 @@ static gboolean composite_frame(GdkPixbufGifAnim* anim, GdkPixbufFrame* frame, g
     success = TRUE;
 
 out:
-    if (lzw_decoder != NULL)
-        g_object_unref(lzw_decoder);
     g_free(index_buffer);
     g_clear_object(&revert_data);
     return success;
