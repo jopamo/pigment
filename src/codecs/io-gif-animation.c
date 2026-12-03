@@ -85,26 +85,6 @@ static gboolean gdk_pixbuf_gif_anim_is_static_image(GdkPixbufAnimation* animatio
     return (gif_anim->first_frame != NULL && gif_anim->first_frame->next == NULL);
 }
 
-G_GNUC_BEGIN_IGNORE_DEPRECATIONS
-static GdkPixbuf* gdk_pixbuf_gif_anim_get_static_image(GdkPixbufAnimation* animation) {
-    GdkPixbufGifAnim* gif_anim;
-    GdkPixbufAnimationIter* iter;
-    GdkPixbuf* pixbuf;
-    GTimeVal start_time = {0, 0};
-
-    gif_anim = GDK_PIXBUF_GIF_ANIM(animation);
-
-    if (gif_anim->first_frame == NULL)
-        return NULL;
-
-    iter = gdk_pixbuf_gif_anim_get_iter(animation, &start_time);
-    pixbuf = gdk_pixbuf_gif_anim_iter_get_pixbuf(iter);
-    g_object_unref(iter);
-
-    return pixbuf;
-}
-G_GNUC_END_IGNORE_DEPRECATIONS
-
 static void gdk_pixbuf_gif_anim_get_size(GdkPixbufAnimation* anim, int* width, int* height) {
     GdkPixbufGifAnim* gif_anim;
 
@@ -372,11 +352,7 @@ out:
     return success;
 }
 
-GdkPixbuf* gdk_pixbuf_gif_anim_iter_get_pixbuf(GdkPixbufAnimationIter* anim_iter) {
-    GdkPixbufGifAnimIter* iter = GDK_PIXBUF_GIF_ANIM_ITER(anim_iter);
-    GdkPixbufGifAnim* anim = iter->gif_anim;
-    GdkPixbufFrame* requested_frame = iter->current_frame ? iter->current_frame : anim->tail_frame;
-
+static GdkPixbuf* get_frame_pixbuf(GdkPixbufGifAnim* anim, GdkPixbufFrame* requested_frame) {
     if (requested_frame == NULL)
         return NULL;
 
@@ -396,6 +372,17 @@ GdkPixbuf* gdk_pixbuf_gif_anim_iter_get_pixbuf(GdkPixbufAnimationIter* anim_iter
     }
 
     return anim->last_frame_data;
+}
+
+static GdkPixbuf* gdk_pixbuf_gif_anim_get_static_image(GdkPixbufAnimation* animation) {
+    GdkPixbufGifAnim* anim = GDK_PIXBUF_GIF_ANIM(animation);
+    return get_frame_pixbuf(anim, anim->first_frame);
+}
+
+static GdkPixbuf* gdk_pixbuf_gif_anim_iter_get_pixbuf(GdkPixbufAnimationIter* anim_iter) {
+    GdkPixbufGifAnimIter* iter = GDK_PIXBUF_GIF_ANIM_ITER(anim_iter);
+    GdkPixbufGifAnim* anim = iter->gif_anim;
+    return get_frame_pixbuf(anim, iter->current_frame ? iter->current_frame : anim->tail_frame);
 }
 
 static gboolean gdk_pixbuf_gif_anim_iter_on_currently_loading_frame(GdkPixbufAnimationIter* anim_iter) {
