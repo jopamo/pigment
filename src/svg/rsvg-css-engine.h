@@ -21,11 +21,20 @@ typedef struct {
     void (*release)(void*, void*);
 } RsvgCssAllocator;
 
+typedef enum {
+    RSVG_PSEUDO_ROOT,
+    RSVG_PSEUDO_FIRST,
+    RSVG_PSEUDO_LAST,
+    RSVG_PSEUDO_ONLY,
+    RSVG_PSEUDO_COUNT
+} RsvgStructuralPseudo;
+
 /* Entries in the atom index and the declaration map share a sheet lifetime. */
 typedef struct {
     GHashTable* declarations;
     GHashTable* atoms;
     GHashTable* attributes; /* optional name -> compiled predicates */
+    struct _RsvgCssAtom* structural[RSVG_PSEUDO_COUNT]; /* borrowed from atoms */
     unsigned kinds;
 } RsvgCssSheet;
 

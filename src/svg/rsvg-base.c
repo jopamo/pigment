@@ -251,10 +251,21 @@ static void rsvg_style_handler_end(RsvgSaxHandler* self, const char* name) {
     }
 }
 
+/* These elements have SAX handlers rather than drawing-tree nodes. Their
+ * contents aren't siblings of the following host element, but they are. */
+static void note_handler_element(RsvgHandle* ctx) {
+    RsvgNode* parent = ctx->priv->currentnode;
+    if (parent) {
+        parent->has_element_child = TRUE;
+        parent->last_element_slot = 0;
+    }
+}
+
 static void rsvg_start_style(RsvgHandle* ctx, RsvgPropertyBag* atts) {
     RsvgSaxHandlerStyle* handler = g_new0(RsvgSaxHandlerStyle, 1);
     const char* type;
 
+    note_handler_element(ctx);
     type = rsvg_property_bag_lookup(atts, "type");
 
     handler->super.parent = ctx->priv->handler;
@@ -457,6 +468,8 @@ static void rsvg_standard_element_start(RsvgHandle* ctx, const char* name, RsvgP
         g_assert(RSVG_NODE_TYPE(newnode) != RSVG_NODE_TYPE_INVALID);
         newnode->name = g_strdup(name);
         newnode->parent = ctx->priv->currentnode;
+        newnode->first_element = !newnode->parent || !newnode->parent->has_element_child;
+        newnode->last_element = !newnode->parent; /* document element */
 
         if (atts) {
             if (!snapshot_attributes(newnode, atts, &ctx->priv->attribute_bytes)) {
@@ -554,6 +567,7 @@ static RsvgSaxHandlerExtra* rsvg_start_extra(RsvgHandle* ctx, const char* name, 
      * This isn't quite the correct behavior - any graphics
      * element may contain a <extra> element.
      */
+    note_handler_element(ctx);
     do_care = treebase != NULL && treebase == currentnode;
 
     handler->super.parent = ctx->priv->handler;

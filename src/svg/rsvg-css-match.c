@@ -7,7 +7,7 @@
 #include <string.h>
 
 typedef struct _Plan Plan;
-typedef struct {
+typedef struct _RsvgCssAtom {
     Plan* subjects;
     char key[];
 } Atom;
@@ -19,7 +19,7 @@ struct _Plan {
     Atom* required[]; /* subject already matched */
 };
 
-enum { UNIVERSAL = 1, TAG = 2, CLASS = 4, ID = 8, ATTRIBUTE = 16 };
+enum { UNIVERSAL = 1, TAG = 2, CLASS = 4, ID = 8, ATTRIBUTE = 16, STRUCTURAL = 32 };
 
 static void atom_free(gpointer data) {
     Atom* atom = data;
@@ -111,9 +111,16 @@ void rsvg_css_sheet_add_selector(RsvgCssSheet* sheet, const char* key, GHashTabl
         }
         memcpy(part, p, len);
         part[len] = 0;
-        guint kind = *p == '#' ? ID : *p == '.' ? CLASS : *p == ':' ? TAG : *p == '[' ? ATTRIBUTE : UNIVERSAL;
+        guint kind = *p == '#'   ? ID
+                     : *p == '.' ? CLASS
+                     : *p == ':' ? TAG
+                     : *p == '[' ? ATTRIBUTE
+                     : *p == '!' ? STRUCTURAL
+                                 : UNIVERSAL;
         /* Nine bits per column: at most 256 simple selectors per column. */
-        specificity += kind == ID ? 1u << 18 : (kind == CLASS || kind == ATTRIBUTE) ? 1u << 9 : kind == TAG;
+        specificity += kind == ID                                                   ? 1u << 18
+                       : (kind == CLASS || kind == ATTRIBUTE || kind == STRUCTURAL) ? 1u << 9
+                                                                                    : kind == TAG;
         sheet->kinds |= kind;
         Atom* atom = g_hash_table_lookup(sheet->atoms, part);
         if (!atom) {
@@ -127,8 +134,10 @@ void rsvg_css_sheet_add_selector(RsvgCssSheet* sheet, const char* key, GHashTabl
             g_hash_table_insert(sheet->atoms, atom->key, atom);
             if (kind == ATTRIBUTE)
                 index_attribute(sheet, atom, part);
+            else if (kind == STRUCTURAL)
+                sheet->structural[part[1] - '0'] = atom;
         }
-        guint priority = kind == ATTRIBUTE ? CLASS : kind;
+        guint priority = kind == ATTRIBUTE ? CLASS : kind == STRUCTURAL ? TAG : kind;
         if (priority >= rank) {
             rank = priority;
             anchor = count;
@@ -263,6 +272,17 @@ static gboolean attribute_matches(const Predicate* test, const char* text, size_
 
 static void identify(const RsvgCssSheet* sheet, const RsvgNode* node, Present* set) {
     const char *tag = node->name, *klass = node->klass, *id = node->id;
+    if (sheet->kinds & STRUCTURAL) {
+        if (!node->parent)
+            record(set, sheet->structural[RSVG_PSEUDO_ROOT]);
+        if (node->first_element)
+            record(set, sheet->structural[RSVG_PSEUDO_FIRST]);
+        if (node->last_element) {
+            record(set, sheet->structural[RSVG_PSEUDO_LAST]);
+            if (node->first_element)
+                record(set, sheet->structural[RSVG_PSEUDO_ONLY]);
+        }
+    }
     if (sheet->attributes && node->atts) {
         for (const char** entry = node->atts; *entry; entry += 2) {
             GArray* tests = g_hash_table_lookup(sheet->attributes, entry[0]);

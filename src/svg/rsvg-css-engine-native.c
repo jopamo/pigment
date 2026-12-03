@@ -548,6 +548,30 @@ static gboolean selector_key(ParseSession* session,
             relation = 0;
             bare_universal = started = FALSE;
         }
+        if (t.kind == LXA2_CSS_COLON) {
+            static const char* const names[RSVG_PSEUDO_COUNT] = {[RSVG_PSEUDO_ROOT] = "root",
+                                                                 [RSVG_PSEUDO_FIRST] = "first-child",
+                                                                 [RSVG_PSEUDO_LAST] = "last-child",
+                                                                 [RSVG_PSEUDO_ONLY] = "only-child"};
+            if (++at == after)
+                return TRUE;
+            if (!take(&session->work_left, 1) || !sheet_token(tokens, at, &t, &text))
+                return FALSE;
+            if (t.kind != LXA2_CSS_IDENT)
+                return TRUE;
+            guint n = 0;
+            while (n < G_N_ELEMENTS(names) && !keyword(text, names[n]))
+                n++;
+            if (n == G_N_ELEMENTS(names))
+                return TRUE;
+            /* Canonical key byte, original cooked length for the input limit. */
+            uint8_t code = '0' + n;
+            css_bytes += text.size - 1;
+            selector_term(key, &used, &css_bytes, '!', (lxa2_span){&code, 1});
+            started = TRUE;
+            bare_universal = FALSE;
+            continue;
+        }
         if (t.kind == LXA2_CSS_LEFT_SQUARE) {
             gboolean valid;
             if (!attribute_key(session, tokens, &at, after, key, &used, &css_bytes, &valid))
