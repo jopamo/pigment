@@ -56,14 +56,10 @@
 #include "gdk-pixbuf-io.h"
 #include "io-gif-animation.h"
 
-#define MAXCOLORMAPSIZE 256
-
 #define INTERLACE 0x40
 #define LOCALCOLORMAP 0x80
 #define BitSet(byte, bit) (((byte) & (bit)) == (bit))
 #define LM_to_uint(a, b) (((b) << 8) | (a))
-
-typedef unsigned char CMap[3][MAXCOLORMAPSIZE];
 
 /* Possible states we can be in. */
 enum {
@@ -72,7 +68,6 @@ enum {
     GIF_GET_NEXT_STEP,
     GIF_GET_FRAME_INFO,
     GIF_GET_EXTENSION,
-    GIF_GET_COLORMAP2,
     GIF_PREPARE_LZW,
     GIF_GET_LZW,
     GIF_DONE
@@ -86,12 +81,8 @@ struct _GifContext {
 
     gboolean has_global_cmap;
 
-    gint global_colormap_size;
-    unsigned int global_bit_pixel;
-
-    CMap frame_color_map;
-    gint frame_colormap_size;
-    unsigned int frame_bit_pixel;
+    gsize palette_bytes, palette_pos;
+    guchar* local_palette; /* Owned here until transferred to the frame. */
 
     GdkPixbufGifAnim* animation;
     GdkPixbufFrame* frame;
@@ -155,49 +146,23 @@ static gboolean gif_read(GifContext* context, guchar* buffer, size_t len) {
     return TRUE;
 }
 
-/* Changes the stage to be GIF_GET_COLORMAP */
-static void gif_set_get_colormap(GifContext* context) {
-    context->global_colormap_size = 0;
+static void gif_start_palette(GifContext* context, guchar flags) {
+    context->palette_bytes = 3 * (2u << (flags & 7));
+    context->palette_pos = 0;
     context->state = GIF_GET_COLORMAP;
 }
 
-static void gif_set_get_colormap2(GifContext* context) {
-    context->state = GIF_GET_COLORMAP2;
-}
-
-static gint gif_get_colormap(GifContext* context) {
-    unsigned char rgb[3];
-
-    while ((unsigned int)context->global_colormap_size < context->global_bit_pixel) {
-        if (!gif_read(context, rgb, sizeof(rgb))) {
-            return -1;
-        }
-
-        context->animation->color_map[context->global_colormap_size * 3 + 0] = rgb[0];
-        context->animation->color_map[context->global_colormap_size * 3 + 1] = rgb[1];
-        context->animation->color_map[context->global_colormap_size * 3 + 2] = rgb[2];
-
-        context->global_colormap_size++;
-    }
-
-    return 0;
-}
-
-static gint gif_get_colormap2(GifContext* context) {
-    unsigned char rgb[3];
-
-    while ((unsigned int)context->frame_colormap_size < context->frame_bit_pixel) {
-        if (!gif_read(context, rgb, sizeof(rgb))) {
-            return -1;
-        }
-
-        context->frame_color_map[0][context->frame_colormap_size] = rgb[0];
-        context->frame_color_map[1][context->frame_colormap_size] = rgb[1];
-        context->frame_color_map[2][context->frame_colormap_size] = rgb[2];
-
-        context->frame_colormap_size++;
-    }
-
+static gint gif_read_palette(GifContext* context) {
+    guchar* palette = context->local_palette ? context->local_palette : context->animation->color_map;
+    gsize count = context->palette_bytes - context->palette_pos;
+    if (context->file == NULL)
+        count = MIN(count, context->input_len - context->input_pos);
+    if (!gif_read(context, palette + context->palette_pos, count))
+        return -1;
+    context->palette_pos += count;
+    if (context->palette_pos != context->palette_bytes)
+        return -1;
+    context->state = context->local_palette ? GIF_PREPARE_LZW : GIF_GET_NEXT_STEP;
     return 0;
 }
 
@@ -378,16 +343,9 @@ static int gif_get_lzw(GifContext* context) {
         context->frame->y_offset = context->y_offset;
         context->frame->interlace = context->frame_interlace;
 
-        if (context->frame_colormap_size > 0) {
-            int i;
-
-            context->frame->color_map = g_malloc(256 * 3);
+        if (context->local_palette != NULL) {
+            context->frame->color_map = g_steal_pointer(&context->local_palette);
             context->frame->color_map_allocated = TRUE;
-            for (i = 0; i < 256; i++) {
-                context->frame->color_map[i * 3 + 0] = context->frame_color_map[0][i];
-                context->frame->color_map[i * 3 + 1] = context->frame_color_map[1][i];
-                context->frame->color_map[i * 3 + 2] = context->frame_color_map[2][i];
-            }
         }
         else {
             context->frame->color_map = context->animation->color_map;
@@ -536,7 +494,6 @@ static gint gif_init(GifContext* context) {
      * next:     whether colormap is sorted by priority of allocation
      * last 3:   size of colormap
      */
-    context->global_bit_pixel = 2 << (buf[10] & 0x07);
     context->has_global_cmap = (buf[10] & 0x80) != 0;
 
     context->animation->width = context->width;
@@ -557,7 +514,7 @@ static gint gif_init(GifContext* context) {
         return -2;
 
     if (context->has_global_cmap) {
-        gif_set_get_colormap(context);
+        gif_start_palette(context, buf[10]);
     }
     else {
         context->state = GIF_GET_NEXT_STEP;
@@ -590,15 +547,15 @@ static gint gif_get_frame_info(GifContext* context) {
 
     context->frame_interlace = BitSet(buf[8], INTERLACE);
 
-    context->frame_colormap_size = 0;
     if (BitSet(buf[8], LOCALCOLORMAP)) {
-        /* Does this frame have it's own colormap. */
-        /* really only relevant when looking at the first frame
-         * of an animated gif. */
-        /* if it does, we need to re-read in the colormap,
-         * the gray_scale, and the bit_pixel */
-        context->frame_bit_pixel = 1 << ((buf[8] & 0x07) + 1);
-        gif_set_get_colormap2(context);
+        /* All byte indices remain addressable; undeclared entries are black. */
+        context->local_palette = g_try_malloc0(sizeof context->animation->color_map);
+        if (context->local_palette == NULL) {
+            g_set_error_literal(context->error, GDK_PIXBUF_ERROR, GDK_PIXBUF_ERROR_INSUFFICIENT_MEMORY,
+                                "Not enough memory to load GIF file");
+            return -2;
+        }
+        gif_start_palette(context, buf[8]);
         return 0;
     }
 
@@ -660,9 +617,7 @@ static gint gif_main_loop(GifContext* context) {
 
             case GIF_GET_COLORMAP:
                 LOG("get_colormap\n");
-                retval = gif_get_colormap(context);
-                if (retval == 0)
-                    context->state = GIF_GET_NEXT_STEP;
+                retval = gif_read_palette(context);
                 break;
 
             case GIF_GET_NEXT_STEP:
@@ -680,13 +635,6 @@ static gint gif_main_loop(GifContext* context) {
                 retval = gif_get_extension(context);
                 if (retval == 0)
                     context->state = GIF_GET_NEXT_STEP;
-                break;
-
-            case GIF_GET_COLORMAP2:
-                LOG("get_colormap2\n");
-                retval = gif_get_colormap2(context);
-                if (retval == 0)
-                    gif_set_prepare_lzw(context);
                 break;
 
             case GIF_PREPARE_LZW:
@@ -742,6 +690,12 @@ static GifContext* new_context(GdkPixbufModuleSizeFunc size_func,
     return context;
 }
 
+static void free_context(GifContext* context) {
+    g_free(context->local_palette);
+    g_free(context->input);
+    g_free(context);
+}
+
 static void noop_size_notify(gint* width, gint* height, gpointer data) {}
 
 static void noop_prepared_notify(GdkPixbuf* pixbuf, GdkPixbufAnimation* anim, gpointer user_data) {}
@@ -793,7 +747,7 @@ static GdkPixbuf* gdk_pixbuf__gif_image_load(FILE* file, GError** error) {
 out:
     g_object_unref(context->animation);
 
-    g_free(context);
+    free_context(context);
 
     return pixbuf;
 }
@@ -841,8 +795,7 @@ static gboolean gdk_pixbuf__gif_image_stop_load(gpointer data, GError** error) {
 
     g_object_unref(context->animation);
 
-    g_free(context->input);
-    g_free(context);
+    free_context(context);
 
     return retval;
 }
@@ -920,7 +873,7 @@ static GdkPixbufAnimation* gdk_pixbuf__gif_image_load_animation(FILE* file, GErr
     if (context->error && *(context->error))
         g_print("%s\n", (*(context->error))->message);
 
-    g_free(context);
+    free_context(context);
     return animation;
 }
 
