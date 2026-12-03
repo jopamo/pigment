@@ -215,6 +215,7 @@ void rsvg_handle_clear_sax_handlers(RsvgHandle* handle) {
     while (handle->priv->handler)
         rsvg_sax_handler_pop(handle, FALSE);
     handle->priv->handler_nest = 0;
+    handle->priv->opaque_depth = 0;
 }
 
 static void rsvg_style_handler_finish(RsvgSaxHandler* self) {
@@ -395,6 +396,12 @@ static void rsvg_standard_element_start(RsvgHandle* ctx, const char* name, RsvgP
     else if (!strcmp(name, "tspan"))
         newnode = rsvg_new_tspan();
     else {
+        /* Keep the host element (order, ID and conditional attributes), but
+         * do not interpret embedded documents or animation as host SVG. */
+        if (!strcmp(name, "foreignObject") || !strcmp(name, "animate") || !strcmp(name, "animateMotion") ||
+            !strcmp(name, "animateTransform") || !strcmp(name, "animateColor") || !strcmp(name, "set") ||
+            !strcmp(name, "discard"))
+            ctx->priv->opaque_depth = 1;
         /* Whenever we encounter a node we don't understand, represent it as a defs.
          * This is like a group, but it doesn't do any rendering of children.  The
          * effect is that we will ignore all children of unknown elements.
@@ -905,6 +912,10 @@ static void rsvg_start_element(void* data, const xmlChar* name, const xmlChar** 
     }
 
     ctx->priv->num_loaded_elements += 1;
+    if (ctx->priv->opaque_depth) {
+        ctx->priv->opaque_depth++;
+        return; /* No host nodes, attribute bags or namespace frames below the boundary. */
+    }
 
     bag = rsvg_property_bag_new((const char**)atts);
     rsvg_push_xmlns_frame(ctx, bag);
@@ -936,6 +947,8 @@ static void rsvg_start_element(void* data, const xmlChar* name, const xmlChar** 
 
 static void rsvg_end_element(void* data, const xmlChar* name) {
     RsvgHandle* ctx = (RsvgHandle*)data;
+    if (ctx->priv->opaque_depth && --ctx->priv->opaque_depth)
+        return;
     const char* local_name = get_localname((const char*)name);
 
     if (ctx->priv->handler_nest > 0 && ctx->priv->handler != NULL) {
@@ -1047,6 +1060,8 @@ static void rsvg_characters_impl(RsvgHandle* ctx, const xmlChar* ch, int len) {
 
 static void rsvg_characters(void* data, const xmlChar* ch, int len) {
     RsvgHandle* ctx = (RsvgHandle*)data;
+    if (ctx->priv->opaque_depth)
+        return;
 
     if (ctx->priv->handler && ctx->priv->handler->characters != NULL) {
         ctx->priv->handler->characters(ctx->priv->handler, (const char*)ch, len);
@@ -1151,7 +1166,7 @@ static void rsvg_processing_instruction(void* ctx, const xmlChar* target, const 
     /* http://www.w3.org/TR/xml-stylesheet/ */
     RsvgHandle* handle = (RsvgHandle*)ctx;
 
-    if (!strcmp((const char*)target, "xml-stylesheet")) {
+    if (!handle->priv->opaque_depth && !strcmp((const char*)target, "xml-stylesheet")) {
         RsvgPropertyBag* atts;
         char** xml_atts;
 

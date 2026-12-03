@@ -111,6 +111,7 @@ struct RsvgHandlePrivate {
      */
     RsvgSaxHandler* handler;
     int handler_nest;
+    guint opaque_depth; /* nonzero inside embedded layout or animation content */
     gsize num_loaded_elements;
 
     GHashTable* entities; /* g_malloc'd string -> xmlEntityPtr */
