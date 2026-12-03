@@ -778,9 +778,10 @@ static gboolean selector_key(ParseSession* session,
 
 /* INVALID at the outermost level skips the rule. Inside a well-formed
  * parenthesis block it falls back to <general-enclosed>, which tests false.
- * OPAQUE is a recognized feature test we do not evaluate, even under not.
+ * For valid terms NO < OPAQUE < YES: conjunction is the minimum and
+ * disjunction the maximum. Negation leaves unevaluated probes OPAQUE.
  * A FALSE return, unlike any condition result, rejects the stylesheet. */
-typedef enum { CONDITION_INVALID, CONDITION_OPAQUE, CONDITION_NO, CONDITION_YES } Condition;
+typedef enum { CONDITION_INVALID, CONDITION_NO, CONDITION_OPAQUE, CONDITION_YES } Condition;
 
 static gboolean supports_condition(ParseSession* session,
                                    SheetTokens* tokens,
@@ -841,12 +842,9 @@ static gboolean supports_condition(ParseSession* session,
             item = CONDITION_OPAQUE;
         else
             item = CONDITION_NO; /* Unrecognized function: <general-enclosed>. */
-        if (op == FIRST)
-            value = item;
-        else if (value == CONDITION_OPAQUE || item == CONDITION_OPAQUE)
-            value = CONDITION_OPAQUE;
-        else if ((op == AND && item == CONDITION_NO) || (op == OR && item == CONDITION_YES))
-            value = item;
+        /* A decisive value does not end parsing: later syntax and resource
+         * failures must still have their normal effect. */
+        value = op == FIRST ? item : op == AND ? MIN(value, item) : MAX(value, item);
         at = part.after;
         if (!nonspace(session, tokens, &at, end, &t, &text))
             return FALSE;
