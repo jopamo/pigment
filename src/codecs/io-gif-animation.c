@@ -314,9 +314,12 @@ static gboolean composite_frame(GdkPixbufGifAnim* anim, GdkPixbufFrame* frame, g
     if (frame->lzw_length != 0 && width > 0 && height > 0) {
         LZWDecoder* decoder;
         gsize capacity;
-        /* Interlace passes can deliver visible rows late. Otherwise stop at the
-         * bottom of the canvas. Only the last decoded row may omit its suffix. */
-        if (!g_size_checked_mul(&capacity, frame->width, frame->interlace ? frame->height : height))
+        int rows = height;
+        /* Row zero arrives first. To reach any visible odd row in the final
+         * interlace pass, decode all even rows, then only the visible odd rows. */
+        if (frame->interlace && height > 1)
+            rows = (frame->height + 1) / 2 + height / 2;
+        if (!g_size_checked_mul(&capacity, frame->width, rows))
             goto out;
         capacity -= frame->width - width;
         index_buffer = g_try_malloc(capacity);
