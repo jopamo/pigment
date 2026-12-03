@@ -380,7 +380,9 @@ static int gif_get_lzw(GifContext* context) {
                 context->frame->action = GDK_PIXBUF_FRAME_DISPOSE;
                 break;
             case 3:
-                context->frame->action = GDK_PIXBUF_FRAME_REVERT;
+                /* The canvas before the first frame is transparent, including on rewind. */
+                context->frame->action =
+                    context->animation->first_frame == NULL ? GDK_PIXBUF_FRAME_DISPOSE : GDK_PIXBUF_FRAME_REVERT;
                 break;
             default:
                 context->frame->action = GDK_PIXBUF_FRAME_RETAIN;
