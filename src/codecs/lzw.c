@@ -25,9 +25,13 @@ typedef struct {
     /* Last index this code represents */
     guint8 index;
 
+    /* First index, inherited from the prefix when extending a phrase */
+    guint8 first;
+
     /* Codeword of previous index or the EOI code if doesn't extend */
     guint16 extends;
 } LZWCode;
+G_STATIC_ASSERT(sizeof(LZWCode) == 4);
 
 struct _LZWDecoder {
     GObject parent_instance;
@@ -55,14 +59,10 @@ struct _LZWDecoder {
 G_DEFINE_TYPE(LZWDecoder, lzw_decoder, G_TYPE_OBJECT)
 
 static void add_code(LZWDecoder* self, int code) {
-    /* Find the first index of the given code */
-    int c = code;
-    while (self->code_table[c].extends != self->eoi_code)
-        c = self->code_table[c].extends;
-
-    /* Make a new code that extends the previous code */
-    self->code_table[self->code_table_size].index = self->code_table[c].index;
-    self->code_table[self->code_table_size].extends = self->last_code;
+    LZWCode* entry = &self->code_table[self->code_table_size];
+    entry->index = self->code_table[code].first;
+    entry->first = self->code_table[self->last_code].first;
+    entry->extends = self->last_code;
     self->code_table_size++;
 }
 
@@ -117,6 +117,7 @@ LZWDecoder* lzw_decoder_new(guint8 code_size) {
 
     for (i = 0; i <= self->eoi_code; i++) {
         self->code_table[i].index = i;
+        self->code_table[i].first = i;
         self->code_table[i].extends = self->eoi_code;
         self->code_table_size++;
     }
