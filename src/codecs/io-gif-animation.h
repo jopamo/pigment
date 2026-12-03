@@ -114,7 +114,8 @@ struct _GdkPixbufFrame {
     GdkPixbufFrame* next;
 
     /* Compressed frame data */
-    GByteArray* lzw_data;
+    guint8* lzw_data;
+    guint lzw_length;
     guint8 lzw_code_size;
 
     /* Position of frame data in image */

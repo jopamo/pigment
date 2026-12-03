@@ -60,7 +60,7 @@ static void gdk_pixbuf_gif_anim_finalize(GObject* object) {
     GdkPixbufFrame* frame = gif_anim->first_frame;
     while (frame != NULL) {
         GdkPixbufFrame* next = frame->next;
-        g_byte_array_unref(frame->lzw_data);
+        g_free(frame->lzw_data);
         if (frame->color_map_allocated)
             g_free(frame->color_map);
         g_free(frame);
@@ -354,7 +354,7 @@ static gboolean composite_frame(GdkPixbufGifAnim* anim, GdkPixbufFrame* frame, g
             goto out;
     }
     lzw_decoder = lzw_decoder_new(frame->lzw_code_size + 1);
-    n_indexes = lzw_decoder_feed(lzw_decoder, frame->lzw_data->data, frame->lzw_data->len, index_buffer, capacity);
+    n_indexes = lzw_decoder_feed(lzw_decoder, frame->lzw_data, frame->lzw_length, index_buffer, capacity);
     /* All fallible allocations precede changes to the cached frame. */
     if (reset)
         memset(gdk_pixbuf_get_pixels(anim->last_frame_data), 0, canvas_size);

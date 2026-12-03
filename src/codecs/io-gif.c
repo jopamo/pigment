@@ -86,6 +86,7 @@ struct _GifContext {
 
     GdkPixbufGifAnim* animation;
     GdkPixbufFrame* frame;
+    guint lzw_capacity;
     int transparent_index;
     int delay_time;
     int disposal;
@@ -309,7 +310,44 @@ static gboolean gif_check_size(GifContext* context, guint width, guint height) {
     return TRUE;
 }
 
+/* Return 1 for a complete data block, 0 for its terminator, or a parser error. */
+static int gif_read_lzw_block(GifContext* context) {
+    GdkPixbufFrame* frame = context->frame;
+    guint length;
+    if (context->block_count == 0 && !gif_read(context, &context->block_count, 1))
+        return -1;
+    if (context->block_count == 0)
+        return 0;
+    if (!context->file && context->block_count > context->input_len - context->input_pos)
+        return -1;
+
+    if (!g_uint_checked_add(&length, frame->lzw_length, context->block_count))
+        goto no_memory;
+    if (length > context->lzw_capacity) {
+        guint doubled = context->lzw_capacity <= G_MAXUINT / 2 ? context->lzw_capacity * 2 : G_MAXUINT;
+        guint capacity = MAX(length, doubled);
+        guint8* data = g_try_realloc(frame->lzw_data, capacity);
+        if (data == NULL)
+            goto no_memory;
+        frame->lzw_data = data;
+        context->lzw_capacity = capacity;
+    }
+    if (!gif_read(context, frame->lzw_data + frame->lzw_length, context->block_count))
+        return -1;
+    frame->lzw_length = length;
+    context->block_count = 0;
+    if (context->animation->last_frame == frame)
+        context->animation->last_frame = NULL;
+    return 1;
+
+no_memory:
+    g_set_error_literal(context->error, GDK_PIXBUF_ERROR, GDK_PIXBUF_ERROR_INSUFFICIENT_MEMORY,
+                        "Not enough memory to load GIF file");
+    return -2;
+}
+
 static int gif_get_lzw(GifContext* context) {
+    int retval;
     if (context->frame == NULL) {
         /* Convert hundredths to milliseconds and retain the default and minimum delays. */
         int delay_time = context->delay_time * 10;
@@ -334,7 +372,7 @@ static int gif_get_lzw(GifContext* context) {
             return -2;
         }
 
-        context->frame->lzw_data = g_byte_array_new();
+        context->lzw_capacity = 0;
         context->frame->lzw_code_size = context->lzw_set_code_size;
 
         context->frame->width = context->frame_len;
@@ -391,39 +429,23 @@ static int gif_get_lzw(GifContext* context) {
         }
     }
 
-    /* read all blocks */
-    while (TRUE) {
-        gint retval, empty_block = FALSE;
-
-        retval = get_data_block(context, (unsigned char*)context->block_buf, &empty_block);
-        if (retval == -2)
-            return retval;
-
-        /* Notify frame update */
-        if ((retval != 0 || empty_block) && context->animation->first_frame == context->frame) {
-            GdkPixbuf* pixbuf = gdk_pixbuf_animation_get_static_image(GDK_PIXBUF_ANIMATION(context->animation));
-            if (pixbuf == NULL) {
-                g_set_error_literal(context->error, GDK_PIXBUF_ERROR, GDK_PIXBUF_ERROR_INSUFFICIENT_MEMORY,
-                                    "Not enough memory to load GIF file");
-                return -2;
-            }
-            (*context->updated_func)(pixbuf, 0, 0, context->frame->width, context->frame->height, context->user_data);
+    do {
+        retval = gif_read_lzw_block(context);
+    } while (retval == 1);
+    if (retval != -2 && context->animation->first_frame == context->frame) {
+        GdkPixbuf* pixbuf = gdk_pixbuf_animation_get_static_image(GDK_PIXBUF_ANIMATION(context->animation));
+        if (pixbuf == NULL) {
+            g_set_error_literal(context->error, GDK_PIXBUF_ERROR, GDK_PIXBUF_ERROR_INSUFFICIENT_MEMORY,
+                                "Not enough memory to load GIF file");
+            return -2;
         }
-
-        if (retval != 0)
-            return retval;
-
-        if (empty_block) {
-            context->frame = NULL;
-            context->state = GIF_GET_NEXT_STEP;
-            return 0;
-        }
-
-        g_byte_array_append(context->frame->lzw_data, context->block_buf, context->block_count);
-        if (context->animation->last_frame == context->frame)
-            context->animation->last_frame = NULL;
-        context->block_count = 0;
+        (*context->updated_func)(pixbuf, 0, 0, context->frame->width, context->frame->height, context->user_data);
     }
+    if (retval == 0) {
+        context->frame = NULL;
+        context->state = GIF_GET_NEXT_STEP;
+    }
+    return retval;
 }
 
 static void gif_set_prepare_lzw(GifContext* context) {
