@@ -232,6 +232,11 @@ static void copy_revert_area(GdkPixbuf* canvas, GdkPixbuf* snapshot, const GdkPi
     int height = gdk_pixbuf_get_height(snapshot);
     guchar* region = gdk_pixbuf_get_pixels(canvas) + frame->y_offset * canvas_stride + frame->x_offset * 4;
     guchar* saved = gdk_pixbuf_get_pixels(snapshot);
+    if (row_bytes == canvas_stride && row_bytes == snapshot_stride) {
+        /* The clipped rows form one contiguous span in both buffers. */
+        memcpy(restore ? region : saved, restore ? saved : region, row_bytes * height);
+        return;
+    }
     for (int y = 0; y < height; y++) {
         if (restore)
             memcpy(region + y * canvas_stride, saved + y * snapshot_stride, row_bytes);
