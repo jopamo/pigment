@@ -93,7 +93,7 @@ typedef struct {
 typedef struct {
     size_t first, end; /* Prelude, excluding the at-keyword. */
     size_t body_after; /* Zero for a statement or an ignored qualified rule. */
-    gboolean list;
+    size_t commas;     /* top-level only; bounded before preparing a qualified rule */
 } SheetRule;
 
 static gboolean parse_sheet(ParseSession* session, const char* source, size_t length, unsigned depth);
@@ -510,7 +510,7 @@ static gboolean attribute_key(ParseSession* session,
 
 static gboolean selector_key(ParseSession* session,
                              SheetTokens* tokens,
-                             size_t first,
+                             size_t* cursor,
                              size_t after,
                              char key[SELECTOR_CAPACITY],
                              size_t* length) {
@@ -518,11 +518,14 @@ static gboolean selector_key(ParseSession* session,
     gboolean started = FALSE, bare_universal = FALSE, dot = FALSE;
     char relation = 0;
     *length = 0;
-    for (size_t at = first; at < after; at++) {
+    size_t at = *cursor;
+    for (; at < after; at++) {
         SheetToken t;
         lxa2_span text;
         if (!take(&session->work_left, 1) || !sheet_token(tokens, at, &t, &text))
             return FALSE;
+        if (t.kind == LXA2_CSS_COMMA)
+            break;
         if (t.kind == LXA2_CSS_SPACE) {
             if (dot)
                 return TRUE;
@@ -583,47 +586,8 @@ static gboolean selector_key(ParseSession* session,
     if (css_bytes > RSVG_MAX_CSS_SELECTOR_LENGTH)
         return FALSE;
     key[used] = 0;
+    *cursor = at;
     *length = used;
-    return TRUE;
-}
-
-/* Record only top-level comma positions. A single selector borrows the rule
- * bounds without allocating. An empty segment invalidates the whole prelude,
- * including selectors before it; validate before publishing declarations. */
-static gboolean split_selectors(ParseSession* session,
-                                SheetTokens* tokens,
-                                Blocks* blocks,
-                                const SheetRule* rule,
-                                Scratch* commas,
-                                size_t* count) {
-    gboolean nonempty = FALSE;
-    *count = 0;
-    for (size_t at = rule->first; at < rule->end;) {
-        SheetToken t;
-        lxa2_span text;
-        if (!take(&session->work_left, 1) || !sheet_token(tokens, at, &t, &text))
-            return FALSE;
-        if (t.kind == LXA2_CSS_COMMA) {
-            if (!nonempty)
-                return TRUE;
-            if (commas->count >= RSVG_MAX_CSS_RULES || !push(commas, &at))
-                return FALSE;
-            nonempty = FALSE;
-            at++;
-        }
-        else {
-            Component part;
-            if (!component(session, blocks, at, rule->end, t.kind, &part))
-                return FALSE;
-            nonempty |= t.kind != LXA2_CSS_SPACE;
-            at = part.after;
-        }
-    }
-    if (nonempty) {
-        *count = commas->count + 1;
-        if (*count > RSVG_MAX_CSS_RULES)
-            return FALSE;
-    }
     return TRUE;
 }
 
@@ -658,7 +622,7 @@ static gboolean read_rule(ParseSession* session,
                 rule->body_after = part.after - part.closed;
             return TRUE;
         }
-        rule->list |= token.kind == LXA2_CSS_COMMA;
+        rule->commas += token.kind == LXA2_CSS_COMMA;
         if (frame->at == frame->after)
             return TRUE;
         if (!take(&session->work_left, 1) || !sheet_token(tokens, frame->at, &token, &text))
@@ -874,30 +838,36 @@ static gboolean append_property_text(ParseSession* session,
     return TRUE;
 }
 
-/* Prepare the keys once, not once per declaration. The common single key
- * stays on the stack. Comma lists pack only usable NUL-terminated keys into
- * session-charged scratch; offsets remain valid if the allocation moves. */
+/* Ordinary selector lists are unforgiving: a syntax error or unsupported
+ * selector discards every branch. A zero output size means ignore the rule;
+ * FALSE is reserved for resource failure. No key is published here. */
 static gboolean prepare_keys(ParseSession* session,
                              SheetTokens* tokens,
                              const SheetRule* rule,
-                             const Scratch* commas,
                              char single[SELECTOR_CAPACITY],
-                             size_t* single_length,
-                             Scratch* packed) {
-    size_t first = rule->first;
-    for (size_t i = 0; i <= commas->count; i++) {
-        size_t after = i == commas->count ? rule->end : ((const size_t*)commas->data)[i];
-        if (!selector_key(session, tokens, first, after, single, single_length))
+                             Scratch* packed,
+                             size_t* bytes) {
+    *bytes = 0;
+    size_t at = rule->first;
+    for (;;) {
+        size_t length;
+        if (!selector_key(session, tokens, &at, rule->end, single, &length))
             return FALSE;
-        first = after + 1;
-        if (commas->count && *single_length) {
-            size_t bytes = *single_length + 1;
-            if (!reserve(packed, packed->count + bytes))
-                return FALSE;
-            memcpy(packed->data + packed->count, single, bytes);
-            packed->count += bytes;
+        if (!length)
+            return TRUE;
+        if (!rule->commas) {
+            *bytes = length + 1;
+            return TRUE;
         }
+        if (!reserve(packed, packed->count + length + 1))
+            return FALSE;
+        memcpy(packed->data + packed->count, single, length + 1);
+        packed->count += length + 1;
+        if (at == rule->end)
+            break;
+        at++; /* selector_key consumed a complete branch up to the comma */
     }
+    *bytes = packed->count;
     return TRUE;
 }
 
@@ -907,26 +877,23 @@ static gboolean emit_rule(ParseSession* session,
                           const SheetRule* rule,
                           lxa2_span source) {
     Declarations list = {.rest = {session, sizeof(Declaration)}};
-    Scratch commas = {session, sizeof(size_t)};
-    size_t selector_count = rule->first < rule->end;
     PropertyText value = {.overflow = {session, 1}};
     char single[SELECTOR_CAPACITY];
-    size_t single_length = 0;
+    size_t bytes;
     Scratch packed = {session, 1};
     gboolean ok = FALSE;
-    if (++session->rules > RSVG_MAX_CSS_RULES)
+    if (++session->rules > RSVG_MAX_CSS_RULES || rule->commas >= RSVG_MAX_CSS_RULES)
         return FALSE;
-    if (rule->list && !split_selectors(session, tokens, blocks, rule, &commas, &selector_count))
+    if (rule->end + 1 == rule->body_after)
+        return TRUE; /* empty body: count the rule and branches, but need no keys */
+    if (!prepare_keys(session, tokens, rule, single, &packed, &bytes))
         goto done;
-    if (!selector_count) {
+    if (!bytes) {
         ok = TRUE;
         goto done;
     }
     if (!declarations(session, tokens, blocks, (RuleFrame){rule->end + 1, rule->body_after}, TRUE, &list))
         goto done;
-    if (list.count && !prepare_keys(session, tokens, rule, &commas, single, &single_length, &packed))
-        goto done;
-    size_t bytes = commas.count ? packed.count : (single_length ? single_length + 1 : 0);
     for (size_t d = 0; d < list.count; d++) {
         void* slot = &list.first;
         if (d && !(slot = entry_at(&list.rest, d - 1)))
@@ -945,8 +912,8 @@ static gboolean emit_rule(ParseSession* session,
             goto done;
         g_autofree char* property = NULL;
         for (size_t at = 0; at < bytes;) {
-            const char* key = commas.count ? (const char*)packed.data + at : single;
-            size_t key_length = commas.count ? strlen(key) : single_length;
+            const char* key = rule->commas ? (const char*)packed.data + at : single;
+            size_t key_length = rule->commas ? strlen(key) : bytes - 1;
             at += key_length + 1;
             /* Estimate retained hash/strings overhead before publishing. */
             size_t charge, next_retained;
@@ -980,7 +947,6 @@ done:
     drop(&packed);
     drop(&value.overflow);
     drop(&list.rest);
-    drop(&commas);
     return ok;
 }
 
