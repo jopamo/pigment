@@ -240,30 +240,29 @@ static void copy_revert_area(GdkPixbuf* canvas, GdkPixbuf* snapshot, const GdkPi
     }
 }
 
-static void dispose_frame(GdkPixbufGifAnim* anim) {
+static void dispose_frame(GdkPixbufGifAnim* anim, gsize stride) {
     GdkPixbufFrame* frame = anim->last_frame;
-    guchar* pixels;
-    int y, x_end, y_end;
 
     /* Remove last frame if required */
     switch (frame->action) {
         case GDK_PIXBUF_FRAME_RETAIN:
             break;
-        case GDK_PIXBUF_FRAME_DISPOSE:
-            /* Replace previous area with background */
-            pixels = gdk_pixbuf_get_pixels(anim->last_frame_data);
-            x_end = MIN(anim->last_frame->x_offset + anim->last_frame->width, anim->width);
-            y_end = MIN(anim->last_frame->y_offset + anim->last_frame->height, anim->height);
-            if (x_end <= anim->last_frame->x_offset)
+        case GDK_PIXBUF_FRAME_DISPOSE: {
+            int width = MIN(frame->width, anim->width - frame->x_offset);
+            int height = MIN(frame->height, anim->height - frame->y_offset);
+            if (width <= 0 || height <= 0)
                 break;
-            for (y = anim->last_frame->y_offset; y < y_end; y++) {
-                gsize offset;
-                if (g_size_checked_mul(&offset, gdk_pixbuf_get_rowstride(anim->last_frame_data), y) &&
-                    g_size_checked_add(&offset, offset, anim->last_frame->x_offset * 4)) {
-                    memset(pixels + offset, 0, (x_end - anim->last_frame->x_offset) * 4);
-                }
-            }
+            /* The clipped rows are within the checked stride * canvas height. */
+            gsize row_bytes = (gsize)width * 4;
+            guchar* region =
+                gdk_pixbuf_get_pixels(anim->last_frame_data) + frame->y_offset * stride + frame->x_offset * 4;
+            if (row_bytes == stride)
+                memset(region, 0, height * stride);
+            else
+                for (int y = 0; y < height; y++)
+                    memset(region + y * stride, 0, row_bytes);
             break;
+        }
         case GDK_PIXBUF_FRAME_REVERT:
             /* Replace previous area with last retained area */
             if (anim->last_frame_revert_data != NULL)
@@ -353,7 +352,7 @@ static gboolean composite_frame(GdkPixbufGifAnim* anim, GdkPixbufFrame* frame, g
     if (reset)
         memset(gdk_pixbuf_get_pixels(anim->last_frame_data), 0, canvas_size);
     else
-        dispose_frame(anim);
+        dispose_frame(anim, stride);
     if (revert_data != NULL)
         copy_revert_area(anim->last_frame_data, revert_data, frame, FALSE);
 
