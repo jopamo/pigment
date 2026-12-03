@@ -386,7 +386,12 @@ static GdkPixbuf* get_frame_pixbuf(GdkPixbufGifAnim* anim, GdkPixbufFrame* reque
     }
 
     while (anim->last_frame != requested_frame) {
-        if (!composite_frame(anim, anim->last_frame->next, FALSE))
+        GdkPixbufFrame* next = anim->last_frame->next;
+        /* An unrequested restore-previous frame leaves no pixels for its successor.
+         * Keep the cached frame so its own disposal still runs before painting. */
+        while (next != requested_frame && next->action == GDK_PIXBUF_FRAME_REVERT)
+            next = next->next;
+        if (!composite_frame(anim, next, FALSE))
             return NULL;
     }
 
