@@ -302,6 +302,7 @@ no_memory:
 
 static int gif_get_lzw(GifContext* context) {
     int retval;
+    guint previous_length;
     if (context->frame == NULL) {
         /* Convert hundredths to milliseconds and retain the default and minimum delays. */
         int delay_time = context->delay_time * 10;
@@ -383,17 +384,25 @@ static int gif_get_lzw(GifContext* context) {
         }
     }
 
+    previous_length = context->frame->lzw_length;
     do {
         retval = gif_read_lzw_block(context);
     } while (retval == 1);
-    if (retval != -2 && context->animation->first_frame == context->frame) {
-        GdkPixbuf* pixbuf = gdk_pixbuf_animation_get_static_image(GDK_PIXBUF_ANIMATION(context->animation));
-        if (pixbuf == NULL) {
-            g_set_error_literal(context->error, GDK_PIXBUF_ERROR, GDK_PIXBUF_ERROR_INSUFFICIENT_MEMORY,
-                                "Not enough memory to load GIF file");
-            return -2;
+    /* Only completed data blocks can change the prepared canvas. */
+    if (retval != -2 && context->animation->first_frame == context->frame &&
+        context->frame->lzw_length != previous_length) {
+        GdkPixbufFrame* frame = context->frame;
+        int width = MIN(frame->width, context->animation->width - frame->x_offset);
+        int height = MIN(frame->height, context->animation->height - frame->y_offset);
+        if (width > 0 && height > 0) {
+            GdkPixbuf* pixbuf = gdk_pixbuf_animation_get_static_image(GDK_PIXBUF_ANIMATION(context->animation));
+            if (pixbuf == NULL) {
+                g_set_error_literal(context->error, GDK_PIXBUF_ERROR, GDK_PIXBUF_ERROR_INSUFFICIENT_MEMORY,
+                                    "Not enough memory to load GIF file");
+                return -2;
+            }
+            (*context->updated_func)(pixbuf, frame->x_offset, frame->y_offset, width, height, context->user_data);
         }
-        (*context->updated_func)(pixbuf, 0, 0, context->frame->width, context->frame->height, context->user_data);
     }
     if (retval == 0) {
         context->frame = NULL;
