@@ -987,24 +987,24 @@ static gboolean DoCompressed(struct bmp_progressive_state* context, GError** err
                 else
                     context->compr.phase = ESCAPE;
                 break;
-            case ENCODED:
-                for (j = 0; j < context->compr.run; j++) {
+            case ENCODED: {
+                gint visible = MIN(context->compr.run, context->Header.width - context->compr.x);
+                for (j = 0; j < visible; j++) {
                     if (context->Compressed == BI_RLE8)
                         idx = c;
                     else if (j & 1)
                         idx = c & 0x0f;
                     else
                         idx = (c >> 4) & 0x0f;
-                    if (context->compr.x < context->Header.width) {
-                        *context->compr.p++ = context->Colormap[idx][2];
-                        *context->compr.p++ = context->Colormap[idx][1];
-                        *context->compr.p++ = context->Colormap[idx][0];
-                        *context->compr.p++ = 0xff;
-                        context->compr.x++;
-                    }
+                    *context->compr.p++ = context->Colormap[idx][2];
+                    *context->compr.p++ = context->Colormap[idx][1];
+                    *context->compr.p++ = context->Colormap[idx][0];
+                    *context->compr.p++ = 0xff;
                 }
+                context->compr.x += visible;
                 context->compr.phase = NEUTRAL;
                 break;
+            }
             case ESCAPE:
                 switch (c) {
                     case END_OF_LINE:
