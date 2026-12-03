@@ -972,24 +972,9 @@ static guchar* compressed_row_pointer(struct bmp_progressive_state* context) {
 
 static gboolean DoCompressed(struct bmp_progressive_state* context, GError** error) {
     gint i, j;
-    gint y;
+    gint y = context->compr.y;
     guchar c;
     gint idx;
-
-    /* context->compr.y might be past the last line because we are
-     * on padding past the end of a valid data, or we might have hit
-     * out-of-bounds data. Either way we just eat-and-ignore the
-     * rest of the file. Doing the check only here and not when
-     * we change y below is fine since BufferSize is always 2 here
-     * and the BMP file format always starts new data on 16-bit
-     * boundaries.
-     */
-    if (context->compr.y >= context->Header.height) {
-        context->BufferDone = 0;
-        return TRUE;
-    }
-
-    y = context->compr.y;
 
     for (i = 0; i < context->BufferSize; i++) {
         c = context->buff[i];
@@ -1106,6 +1091,9 @@ static gboolean DoCompressed(struct bmp_progressive_state* context, GError** err
 
     if (context->compr.y > y) {
         gint new_y = MIN(context->compr.y, context->Header.height);
+        /* An end marker, final line ending or vertical delta can finish the bitmap. */
+        if (new_y == context->Header.height)
+            context->read_state = READ_STATE_DONE;
         (*context->updated_func)(context->pixbuf, 0, context->Header.height - new_y, context->Header.width, new_y - y,
                                  context->user_data);
     }
