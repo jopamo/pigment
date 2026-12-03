@@ -35,8 +35,6 @@ typedef struct {
 G_STATIC_ASSERT(sizeof(LZWCode) == 4);
 
 struct _LZWDecoder {
-    GObject parent_instance;
-
     /* Initial code size */
     int min_code_size;
 
@@ -58,8 +56,6 @@ struct _LZWDecoder {
     /* Last code processed */
     int last_code;
 };
-
-G_DEFINE_TYPE(LZWDecoder, lzw_decoder, G_TYPE_OBJECT)
 
 static void add_code(LZWDecoder* self, int code) {
     LZWCode* entry = &self->code_table[self->code_table_size];
@@ -87,17 +83,15 @@ static gsize write_indexes(LZWDecoder* self, int c, guint8* output, gsize output
     return count;
 }
 
-void lzw_decoder_class_init(LZWDecoderClass* klass) {}
-
-void lzw_decoder_init(LZWDecoder* self) {}
-
 LZWDecoder* lzw_decoder_new(guint8 code_size) {
     LZWDecoder* self;
     int i;
 
     g_return_val_if_fail(code_size > 0 && code_size <= LZW_CODE_MAX, NULL);
 
-    self = g_object_new(lzw_decoder_get_type(), NULL);
+    self = g_try_malloc(sizeof *self);
+    if (self == NULL)
+        return NULL;
 
     self->min_code_size = code_size;
     self->code_size = code_size;
@@ -106,15 +100,18 @@ LZWDecoder* lzw_decoder_new(guint8 code_size) {
     self->clear_code = 1 << (code_size - 1);
     self->eoi_code = self->clear_code + 1;
 
-    for (i = 0; i <= self->eoi_code; i++) {
+    /* Later slots are initialized by add_code before the table size grows. */
+    self->code_table_size = self->eoi_code + 1;
+    for (i = 0; i < self->code_table_size; i++) {
         self->code_table[i].index = i;
         self->code_table[i].first = i;
         self->lengths[i] = 1;
         self->code_table[i].extends = self->eoi_code;
-        self->code_table_size++;
     }
 
     /* Start with an empty codeword following an implicit clear codeword */
+    self->pending = 0;
+    self->pending_bits = 0;
     self->last_code = self->clear_code;
 
     return self;
@@ -125,7 +122,7 @@ gsize lzw_decoder_feed(LZWDecoder* self, guint8* input, gsize input_length, guin
     guint pending;
     int pending_bits;
 
-    g_return_val_if_fail(LZW_IS_DECODER(self), 0);
+    g_return_val_if_fail(self != NULL, 0);
 
     /* Ignore data after "end of information" codeword */
     if (self->last_code == self->eoi_code)

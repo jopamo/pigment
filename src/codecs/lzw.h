@@ -18,15 +18,16 @@
 #ifndef GDK_PIXBUF_LZW_H
 #define GDK_PIXBUF_LZW_H
 
-#include <glib-object.h>
+#include <glib.h>
 
 G_BEGIN_DECLS
 
-G_DECLARE_FINAL_TYPE(LZWDecoder, lzw_decoder, LZW, DECODER, GObject)
+typedef struct _LZWDecoder LZWDecoder;
 
 /* Maximum code size in bits */
 #define LZW_CODE_MAX 12
 
+/* Returns NULL on allocation failure. Release the decoder with g_free(). */
 LZWDecoder* lzw_decoder_new(guint8 code_size);
 
 gsize lzw_decoder_feed(LZWDecoder* decoder, guint8* input, gsize input_length, guint8* output, gsize output_length);

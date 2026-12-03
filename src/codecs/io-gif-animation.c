@@ -339,8 +339,10 @@ static gboolean composite_frame(GdkPixbufGifAnim* anim, GdkPixbufFrame* frame, g
         if (index_buffer == NULL)
             goto out;
         decoder = lzw_decoder_new(frame->lzw_code_size + 1);
+        if (decoder == NULL)
+            goto out;
         n_indexes = lzw_decoder_feed(decoder, frame->lzw_data, frame->lzw_length, index_buffer, capacity);
-        g_object_unref(decoder);
+        g_free(decoder);
     }
     /* All fallible allocations precede changes to the cached frame. */
     if (reset)
