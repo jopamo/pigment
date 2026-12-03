@@ -315,6 +315,8 @@ static gboolean composite_frame(GdkPixbufGifAnim* anim, GdkPixbufFrame* frame, g
     int height = MIN(frame->height, MAX(0, anim->height - frame->y_offset));
     gboolean success = FALSE;
     GdkPixbuf* revert_data = NULL;
+    guint code_size = frame->lzw_code_size + 1;
+    guint64 codes = (guint64)frame->lzw_length * 8 / code_size;
 
     if (!g_size_checked_mul(&canvas_size, stride, anim->height))
         goto out;
@@ -324,7 +326,7 @@ static gboolean composite_frame(GdkPixbufGifAnim* anim, GdkPixbufFrame* frame, g
         if (revert_data == NULL)
             goto out;
     }
-    if (frame->lzw_length != 0 && width > 0 && height > 0) {
+    if (codes != 0 && width > 0 && height > 0) {
         LZWDecoder* decoder;
         gsize capacity;
         int rows = height;
@@ -335,10 +337,13 @@ static gboolean composite_frame(GdkPixbufGifAnim* anim, GdkPixbufFrame* frame, g
         if (!g_size_checked_mul(&capacity, frame->width, rows))
             goto out;
         capacity -= frame->width - width;
+        /* Starting with literals, each code can extend a phrase by at most one
+         * index. A phrase also cannot exceed the number of dictionary slots. */
+        capacity = MIN(capacity, codes * MIN(codes, 1u << LZW_CODE_MAX));
         index_buffer = g_try_malloc(capacity);
         if (index_buffer == NULL)
             goto out;
-        decoder = lzw_decoder_new(frame->lzw_code_size + 1);
+        decoder = lzw_decoder_new(code_size);
         if (decoder == NULL)
             goto out;
         n_indexes = lzw_decoder_feed(decoder, frame->lzw_data, frame->lzw_length, index_buffer, capacity);
