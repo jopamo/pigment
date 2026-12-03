@@ -73,6 +73,8 @@ enum {
     GIF_DONE
 };
 
+typedef enum { EXT_LABEL, EXT_CONTROL, EXT_APPLICATION, EXT_LOOP, EXT_SKIP } GifExtensionPhase;
+
 typedef struct _GifContext GifContext;
 struct _GifContext {
     int state; /* really only relevant for progressive loading */
@@ -110,13 +112,10 @@ struct _GifContext {
     gsize input_pos, input_len, input_capacity;
 
     /* extension context */
-    guchar extension_label;
-    guchar extension_flag;
-    gboolean in_loop_extension;
+    GifExtensionPhase extension_phase;
 
     /* get block context */
     guchar block_count;
-    guchar block_buf[280];
 
     guchar lzw_set_code_size;
 
@@ -167,124 +166,79 @@ static gint gif_read_palette(GifContext* context) {
     return 0;
 }
 
-/*
- * in order for this function to work, we need to perform some black magic.
- * We want to return -1 to let the calling function know, as before, that it needs
- * more bytes.  If we return 0, we were able to successfully read all block->count bytes.
- * Problem is, we don't want to reread block_count every time, so we check to see if
- * context->block_count is 0 before we read in the function.
- *
- * As a result, context->block_count MUST be 0 the first time the get_data_block is called
- * within a context, and cannot be 0 the second time it's called.
- */
-
-static int get_data_block(GifContext* context, unsigned char* buf, gint* empty_block) {
-    if (context->block_count == 0) {
-        if (!gif_read(context, &context->block_count, 1)) {
-            return -1;
-        }
-    }
-
-    if (context->block_count == 0)
-        if (empty_block) {
-            *empty_block = TRUE;
-            return 0;
-        }
-
-    if (!gif_read(context, buf, context->block_count)) {
-        return -1;
-    }
-
-    return 0;
-}
-
-static void gif_set_get_extension(GifContext* context) {
-    context->state = GIF_GET_EXTENSION;
-    context->extension_flag = TRUE;
-    context->extension_label = 0;
-    context->block_count = 0;
-}
-
 static int gif_get_extension(GifContext* context) {
-    gint retval;
-    gint empty_block = FALSE;
+    guchar file_block[255];
+    if (context->extension_phase == EXT_LABEL) {
+        guchar label;
+        if (!gif_read(context, &label, 1))
+            return -1;
+        switch (label) {
+            case 0xf9:
+                context->extension_phase = EXT_CONTROL;
+                break;
+            case 0xff:
+                context->extension_phase = EXT_APPLICATION;
+                break;
+            default:
+                context->extension_phase = EXT_SKIP;
+                break;
+        }
+    }
 
-    if (context->extension_flag) {
-        if (context->extension_label == 0) {
-            /* I guess bad things can happen if we have an extension of 0 )-: */
-            /* I should look into this sometime */
-            if (!gif_read(context, &context->extension_label, 1)) {
+    while (TRUE) {
+        const guchar* block;
+        guint count;
+        if (context->block_count == 0) {
+            if (!gif_read(context, &context->block_count, 1))
+                return -1;
+            if (context->block_count == 0)
+                return 0;
+        }
+        count = context->block_count;
+        if (context->file) {
+            if (!gif_read(context, file_block, count))
+                return -1;
+            block = file_block;
+        }
+        else {
+            gsize available = context->input_len - context->input_pos;
+            if (available < count) {
+                /* Skipped data need not be carried over to the next write. */
+                if (context->extension_phase == EXT_SKIP) {
+                    context->input_pos = context->input_len;
+                    context->block_count -= available;
+                }
                 return -1;
             }
+            block = context->input + context->input_pos;
+            context->input_pos += count;
         }
-
-        switch (context->extension_label) {
-            case 0xf9: /* Graphic Control Extension */
-                retval = get_data_block(context, (unsigned char*)context->block_buf, NULL);
-                if (retval != 0)
-                    return retval;
-
-                if (context->frame == NULL) {
-                    /* I only want to set the transparency if I haven't
-                     * created the frame yet.
-                     */
-                    context->disposal = (context->block_buf[0] >> 2) & 0x7;
-                    context->delay_time = LM_to_uint(context->block_buf[1], context->block_buf[2]);
-
-                    if ((context->block_buf[0] & 0x1) != 0) {
-                        context->transparent_index = context->block_buf[3];
-                    }
-                    else {
-                        context->transparent_index = -1;
-                    }
+        context->block_count = 0;
+        switch (context->extension_phase) {
+            case EXT_CONTROL:
+                if (count >= 4 && context->frame == NULL) {
+                    context->disposal = (block[0] >> 2) & 7;
+                    context->delay_time = LM_to_uint(block[1], block[2]);
+                    context->transparent_index = (block[0] & 1) ? block[3] : -1;
                 }
-
-                /* Now we've successfully loaded this one, we continue on our way */
-                context->block_count = 0;
-                context->extension_flag = FALSE;
+                context->extension_phase = EXT_SKIP;
                 break;
-            case 0xff: /* application extension */
-                if (!context->in_loop_extension) {
-                    retval = get_data_block(context, (unsigned char*)context->block_buf, NULL);
-                    if (retval != 0)
-                        return retval;
-                    if (!strncmp((gchar*)context->block_buf, "NETSCAPE2.0", 11) ||
-                        !strncmp((gchar*)context->block_buf, "ANIMEXTS1.0", 11)) {
-                        context->in_loop_extension = TRUE;
-                    }
-                    context->block_count = 0;
-                }
-                if (context->in_loop_extension) {
-                    do {
-                        retval = get_data_block(context, (unsigned char*)context->block_buf, &empty_block);
-                        if (retval != 0)
-                            return retval;
-                        if (context->block_buf[0] == 0x01) {
-                            context->animation->loop = context->block_buf[1] + (context->block_buf[2] << 8);
-                            if (context->animation->loop != 0)
-                                context->animation->loop++;
-                        }
-                        context->block_count = 0;
-                    } while (!empty_block);
-                    context->in_loop_extension = FALSE;
-                    context->extension_flag = FALSE;
-                    return 0;
+            case EXT_APPLICATION:
+                context->extension_phase =
+                    count >= 11 && (memcmp(block, "NETSCAPE2.0", 11) == 0 || memcmp(block, "ANIMEXTS1.0", 11) == 0)
+                        ? EXT_LOOP
+                        : EXT_SKIP;
+                break;
+            case EXT_LOOP:
+                if (count >= 3 && block[0] == 1) {
+                    int repeats = LM_to_uint(block[1], block[2]);
+                    context->animation->loop = repeats == 0 ? 0 : repeats + 1;
                 }
                 break;
             default:
-                /* Unhandled extension */
                 break;
         }
     }
-    /* read all blocks, until I get an empty block, in case there was an extension I didn't know about. */
-    do {
-        retval = get_data_block(context, (unsigned char*)context->block_buf, &empty_block);
-        if (retval != 0)
-            return retval;
-        context->block_count = 0;
-    } while (!empty_block);
-
-    return 0;
 }
 
 static void gif_set_get_lzw(GifContext* context) {
@@ -610,7 +564,8 @@ static gint gif_get_next_step(GifContext* context) {
 
         if (c == '!') {
             /* Check the extension */
-            gif_set_get_extension(context);
+            context->extension_phase = EXT_LABEL;
+            context->state = GIF_GET_EXTENSION;
             return 0;
         }
 
@@ -707,7 +662,6 @@ static GifContext* new_context(GdkPixbufModuleSizeFunc size_func,
     context->updated_func = updated_func;
     context->user_data = user_data;
     context->animation->loop = 1;
-    context->in_loop_extension = FALSE;
 
     return context;
 }
