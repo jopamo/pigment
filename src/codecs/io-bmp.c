@@ -460,8 +460,11 @@ static gboolean DecodeColormap(guchar* buff, struct bmp_progressive_state* State
 
     samples = (State->Header.size == 12 ? 3 : 4);
     newbuffersize = State->Header.n_colors * samples;
-    if (newbuffersize / samples != State->Header.n_colors) /* Integer overflow check */
+    if (newbuffersize / samples != State->Header.n_colors) {
+        g_set_error_literal(error, GDK_PIXBUF_ERROR, GDK_PIXBUF_ERROR_CORRUPT_IMAGE, "Error while decoding colormap");
+        State->read_state = READ_STATE_ERROR;
         return FALSE;
+    }
     if (State->BufferSize < newbuffersize) {
         State->BufferSize = newbuffersize;
         if (!grow_buffer(State, error))
@@ -469,7 +472,13 @@ static gboolean DecodeColormap(guchar* buff, struct bmp_progressive_state* State
         return TRUE;
     }
 
-    State->Colormap = g_malloc0((1 << State->Header.depth) * sizeof(*State->Colormap));
+    State->Colormap = g_try_malloc0_n(1u << State->Header.depth, sizeof(*State->Colormap));
+    if (State->Colormap == NULL) {
+        g_set_error_literal(error, GDK_PIXBUF_ERROR, GDK_PIXBUF_ERROR_INSUFFICIENT_MEMORY,
+                            "Not enough memory to load bitmap image");
+        State->read_state = READ_STATE_ERROR;
+        return FALSE;
+    }
     for (i = 0; i < State->Header.n_colors; i++)
 
     {
@@ -596,7 +605,12 @@ static gpointer gdk_pixbuf__bmp_image_begin_load(GdkPixbufModuleSizeFunc size_fu
     g_assert(prepared_func != NULL);
     g_assert(updated_func != NULL);
 
-    context = g_new0(struct bmp_progressive_state, 1);
+    context = g_try_malloc0(sizeof *context);
+    if (context == NULL) {
+        g_set_error_literal(error, GDK_PIXBUF_ERROR, GDK_PIXBUF_ERROR_INSUFFICIENT_MEMORY,
+                            "Not enough memory to load bitmap image");
+        return NULL;
+    }
     context->size_func = size_func;
     context->prepared_func = prepared_func;
     context->updated_func = updated_func;
@@ -604,22 +618,12 @@ static gpointer gdk_pixbuf__bmp_image_begin_load(GdkPixbufModuleSizeFunc size_fu
 
     context->read_state = READ_STATE_HEADERS;
 
-    context->BufferSize = 26;
-    context->BufferPadding = 0;
-    context->buff = g_malloc(26);
-    context->BufferDone = 0;
     /* 14 for the BitmapFileHeader, 12 for the BitmapImageHeader */
-
-    context->Colormap = NULL;
-
-    context->Lines = 0;
-
-    context->Type = 0;
-
-    memset(&context->Header, 0, sizeof(struct headerpair));
-    memset(&context->compr, 0, sizeof(struct bmp_compression_state));
-
-    context->pixbuf = NULL;
+    context->BufferSize = 26;
+    if (!grow_buffer(context, error)) {
+        g_free(context);
+        return NULL;
+    }
 
     return (gpointer)context;
 }
@@ -1160,11 +1164,8 @@ static gboolean gdk_pixbuf__bmp_image_load_increment(gpointer data, const guchar
                 break;
 
             case READ_STATE_PALETTE:
-                if (!DecodeColormap(context->buff, context, error)) {
-                    g_set_error_literal(error, GDK_PIXBUF_ERROR, GDK_PIXBUF_ERROR_CORRUPT_IMAGE,
-                                        "Error while decoding colormap");
+                if (!DecodeColormap(context->buff, context, error))
                     return FALSE;
-                }
                 break;
 
             case READ_STATE_BITMASKS:
