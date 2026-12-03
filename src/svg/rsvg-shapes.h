@@ -51,6 +51,9 @@ RsvgNode* rsvg_new_circle(void);
 G_GNUC_INTERNAL
 RsvgNode* rsvg_new_ellipse(void);
 
+G_GNUC_INTERNAL
+void rsvg_basic_shape_update_geometry(RsvgNode* node);
+
 typedef struct _RsvgNodePath RsvgNodePath;
 
 struct _RsvgNodePath {

@@ -281,10 +281,55 @@ double _rsvg_css_normalize_length(const RsvgLength* in, RsvgDrawingCtx* ctx, cha
     return 0;
 }
 
+static gboolean parse_numeric_length(const char* str, const char* end, gboolean allow_number, RsvgLength* length) {
+    char* number_end;
+    RsvgLength parsed = {0};
+    parsed.length = g_ascii_strtod(str, &number_end);
+    if (number_end == str || !isfinite(parsed.length))
+        return FALSE;
+    for (const char* p = str; p < number_end; p++)
+        if (!strchr("+-0123456789.eE", *p) || (*p == '.' && !g_ascii_isdigit(p[1])))
+            return FALSE;
+    if (number_end == end && !allow_number && parsed.length != 0)
+        return FALSE;
+    parsed.factor = '\0';
+    if (number_end < end) {
+        if (end - number_end == 1 && *number_end == '%') {
+            parsed.length /= 100;
+            parsed.factor = 'p';
+        }
+        else if (end - number_end != 2)
+            return FALSE;
+        else {
+            static const struct {
+                const char* unit;
+                char factor;
+                double scale;
+            } units[] = {{"px", '\0', 1},
+                         {"em", 'm', 1},
+                         {"ex", 'x', 1},
+                         {"in", 'i', 1},
+                         {"pt", 'i', 1 / POINTS_PER_INCH},
+                         {"pc", 'i', 1 / PICA_PER_INCH},
+                         {"cm", 'i', 1 / CM_PER_INCH},
+                         {"mm", 'i', 1 / MM_PER_INCH}};
+            guint unit;
+            for (unit = 0; unit < G_N_ELEMENTS(units); unit++)
+                if (!g_ascii_strncasecmp(number_end, units[unit].unit, 2))
+                    break;
+            if (unit == G_N_ELEMENTS(units))
+                return FALSE;
+            parsed.length *= units[unit].scale;
+            parsed.factor = units[unit].factor;
+        }
+    }
+    *length = parsed;
+    return TRUE;
+}
+
 gboolean rsvg_css_parse_baseline_shift(const char* str, RsvgLength* shift) {
     const char* end;
-    char* number_end;
-    RsvgLength parsed;
+    RsvgLength parsed = {0};
 
     while (g_ascii_isspace(*str))
         str++;
@@ -298,46 +343,52 @@ gboolean rsvg_css_parse_baseline_shift(const char* str, RsvgLength* shift) {
         parsed.length = len == 3 ? -0.2 : len == 5 ? 0.4 : 0;
         parsed.factor = 'b';
     }
-    else {
-        parsed.length = g_ascii_strtod(str, &number_end);
-        if (number_end == str || !isfinite(parsed.length))
-            return FALSE;
-        for (const char* p = str; p < number_end; p++)
-            if (!strchr("+-0123456789.eE", *p))
-                return FALSE;
-        parsed.factor = '\0';
-        if (number_end < end) {
-            if (end - number_end == 1 && *number_end == '%') {
-                parsed.length /= 100;
-                parsed.factor = 'p';
-            }
-            else if (end - number_end != 2)
-                return FALSE;
-            else {
-                static const struct {
-                    const char* unit;
-                    char factor;
-                    double scale;
-                } units[] = {{"px", '\0', 1},
-                             {"em", 'm', 1},
-                             {"ex", 'x', 1},
-                             {"in", 'i', 1},
-                             {"pt", 'i', 1 / POINTS_PER_INCH},
-                             {"pc", 'i', 1 / PICA_PER_INCH},
-                             {"cm", 'i', 1 / CM_PER_INCH},
-                             {"mm", 'i', 1 / MM_PER_INCH}};
-                guint unit;
-                for (unit = 0; unit < G_N_ELEMENTS(units); unit++)
-                    if (!g_ascii_strncasecmp(number_end, units[unit].unit, 2))
-                        break;
-                if (unit == G_N_ELEMENTS(units))
-                    return FALSE;
-                parsed.length *= units[unit].scale;
-                parsed.factor = units[unit].factor;
-            }
-        }
-    }
+    else
+        return parse_numeric_length(str, end, TRUE, shift);
     *shift = parsed;
+    return TRUE;
+}
+
+RsvgGeometryKind rsvg_geometry_kind(const char* name) {
+    switch (*name) {
+        case 'x':
+        case 'y':
+            if (!name[1])
+                return RSVG_GEOMETRY_POSITION;
+            break;
+        case 'c':
+            if ((name[1] == 'x' || name[1] == 'y') && !name[2])
+                return RSVG_GEOMETRY_POSITION;
+            break;
+        case 'r':
+            if (!name[1])
+                return RSVG_GEOMETRY_RADIUS;
+            if ((name[1] == 'x' || name[1] == 'y') && !name[2])
+                return RSVG_GEOMETRY_AUTO_SIZE;
+            break;
+        case 'w':
+        case 'h':
+            if (!strcmp(name, "width") || !strcmp(name, "height"))
+                return RSVG_GEOMETRY_AUTO_SIZE;
+            break;
+    }
+    return RSVG_GEOMETRY_NONE;
+}
+
+gboolean rsvg_parse_geometry_length(RsvgGeometryKind kind, const char* str, gboolean attribute, RsvgLength* out) {
+    while (g_ascii_isspace(*str))
+        str++;
+    const char* end = str + strlen(str);
+    while (end > str && g_ascii_isspace(end[-1]))
+        end--;
+    if (kind == RSVG_GEOMETRY_AUTO_SIZE && end - str == 4 && !g_ascii_strncasecmp(str, "auto", 4)) {
+        *out = (RsvgLength){.factor = 'a'};
+        return TRUE;
+    }
+    RsvgLength length;
+    if (!parse_numeric_length(str, end, attribute, &length) || (kind != RSVG_GEOMETRY_POSITION && length.length < 0))
+        return FALSE;
+    *out = length;
     return TRUE;
 }
 

@@ -281,44 +281,78 @@ RsvgNode* rsvg_new_line(void) {
     return &line->super;
 }
 
-struct _RsvgNodeRect {
+/* Coordinates stay in user units until drawing: one node can render into
+ * several viewports. Attribute-only shapes need no separate style storage. */
+typedef struct {
     RsvgNode super;
-    RsvgLength x, y, w, h, rx, ry;
-    gboolean got_rx, got_ry;
-};
+    const char* const* names;
+    guint count, attributes;
+    RsvgLength* effective;
+    RsvgLength specified[];
+} BasicShape;
 
-typedef struct _RsvgNodeRect RsvgNodeRect;
+static const char* const rect_names[] = {"x", "y", "width", "height", "rx", "ry"};
+static const char* const circle_names[] = {"cx", "cy", "r"};
+static const char* const ellipse_names[] = {"cx", "cy", "rx", "ry"};
 
-static void _rsvg_node_rect_set_atts(RsvgNode* self, RsvgHandle* ctx, RsvgPropertyBag* atts) {
-    const char *klazz = NULL, *id = NULL, *value;
-    RsvgNodeRect* rect = (RsvgNodeRect*)self;
-
-    if (rsvg_property_bag_size(atts)) {
-        if ((value = rsvg_property_bag_lookup(atts, "x")))
-            rect->x = _rsvg_css_parse_length(value);
-        if ((value = rsvg_property_bag_lookup(atts, "y")))
-            rect->y = _rsvg_css_parse_length(value);
-        if ((value = rsvg_property_bag_lookup(atts, "width")))
-            rect->w = _rsvg_css_parse_length(value);
-        if ((value = rsvg_property_bag_lookup(atts, "height")))
-            rect->h = _rsvg_css_parse_length(value);
-        if ((value = rsvg_property_bag_lookup(atts, "rx"))) {
-            rect->rx = _rsvg_css_parse_length(value);
-            rect->got_rx = TRUE;
-        }
-        if ((value = rsvg_property_bag_lookup(atts, "ry"))) {
-            rect->ry = _rsvg_css_parse_length(value);
-            rect->got_ry = TRUE;
-        }
-        if ((value = rsvg_property_bag_lookup(atts, "class")))
-            klazz = value;
-        if ((value = rsvg_property_bag_lookup(atts, "id"))) {
-            id = value;
-            rsvg_defs_register_name(ctx->priv->defs, value, self);
-        }
-
-        rsvg_parse_style_attrs(ctx, self->state, "rect", klazz, id, atts);
+static void basic_shape_set_atts(RsvgNode* node, RsvgHandle* ctx, RsvgPropertyBag* atts) {
+    BasicShape* shape = (BasicShape*)node;
+    for (guint i = 0; i < shape->count; i++) {
+        const char* name = shape->names[i];
+        const char* value = rsvg_property_bag_lookup(atts, name);
+        if (value && rsvg_parse_geometry_length(rsvg_geometry_kind(name), value, TRUE, &shape->specified[i]))
+            shape->attributes |= 1u << i;
     }
+    if (node->id)
+        rsvg_defs_register_name(ctx->priv->defs, node->id, node);
+    rsvg_parse_style_attrs(ctx, node->state, node->name, node->klass, node->id, atts);
+}
+
+/* Called after cascading document or replacement user styles. Do not
+ * inherit geometry from a group or carry a previous user override forward. */
+void rsvg_basic_shape_update_geometry(RsvgNode* node) {
+    BasicShape* shape = (BasicShape*)node;
+    RsvgLength* next = NULL;
+    if (g_hash_table_size(node->state->styles)) {
+        for (guint i = 0; i < shape->count; i++) {
+            const char* name = shape->names[i];
+            const StyleValueData* css = g_hash_table_lookup(node->state->styles, name);
+            RsvgLength length;
+            if (!css || (css->origin == RSVG_STYLE_ORIGIN_USER && !css->important && (shape->attributes & (1u << i))))
+                continue;
+            if (!rsvg_parse_geometry_length(rsvg_geometry_kind(name), css->value, FALSE, &length))
+                continue;
+            if (!next) {
+                next = shape->effective != shape->specified ? shape->effective : g_new(RsvgLength, shape->count);
+                memcpy(next, shape->specified, shape->count * sizeof(*next));
+            }
+            next[i] = length;
+        }
+    }
+    if (!next && shape->effective != shape->specified)
+        g_free(shape->effective);
+    shape->effective = next ? next : shape->specified;
+}
+
+static void basic_shape_free(RsvgNode* node) {
+    BasicShape* shape = (BasicShape*)node;
+    if (shape->effective != shape->specified)
+        g_free(shape->effective);
+    _rsvg_node_free(node);
+}
+
+static RsvgNode* basic_shape_new(RsvgNodeType type, const char* const* names, guint count) {
+    BasicShape* shape = g_malloc0(sizeof(*shape) + count * sizeof(RsvgLength));
+    _rsvg_node_init(&shape->super, type);
+    shape->super.free = basic_shape_free;
+    shape->super.set_atts = basic_shape_set_atts;
+    shape->names = names;
+    shape->count = count;
+    shape->effective = shape->specified;
+    for (guint i = 0; i < count; i++)
+        if (rsvg_geometry_kind(names[i]) == RSVG_GEOMETRY_AUTO_SIZE)
+            shape->specified[i].factor = 'a';
+    return &shape->super;
 }
 
 static void _rsvg_node_rect_draw(RsvgNode* self, RsvgDrawingCtx* ctx, int dominate) {
@@ -327,15 +361,16 @@ static void _rsvg_node_rect_draw(RsvgNode* self, RsvgDrawingCtx* ctx, int domina
     gboolean rx_valid, ry_valid;
     RsvgPathBuilder builder;
     cairo_path_t* path;
-    RsvgNodeRect* rect = (RsvgNodeRect*)self;
+    const RsvgLength* geometry = ((BasicShape*)self)->effective;
 
-    x = _rsvg_css_normalize_length(&rect->x, ctx, 'h');
-    y = _rsvg_css_normalize_length(&rect->y, ctx, 'v');
+    rsvg_state_reinherit_top(ctx, self->state, dominate);
+    x = _rsvg_css_normalize_length(&geometry[0], ctx, 'h');
+    y = _rsvg_css_normalize_length(&geometry[1], ctx, 'v');
 
-    w = _rsvg_css_normalize_length(&rect->w, ctx, 'h');
-    h = _rsvg_css_normalize_length(&rect->h, ctx, 'v');
-    rx = _rsvg_css_normalize_length(&rect->rx, ctx, 'h');
-    ry = _rsvg_css_normalize_length(&rect->ry, ctx, 'v');
+    w = _rsvg_css_normalize_length(&geometry[2], ctx, 'h');
+    h = _rsvg_css_normalize_length(&geometry[3], ctx, 'v');
+    rx = _rsvg_css_normalize_length(&geometry[4], ctx, 'h');
+    ry = _rsvg_css_normalize_length(&geometry[5], ctx, 'v');
 
     /* Per SVG 1.1, negative width/height are in error and the element is not rendered. */
     if (w < 0. || h < 0.)
@@ -345,8 +380,8 @@ static void _rsvg_node_rect_draw(RsvgNode* self, RsvgDrawingCtx* ctx, int domina
         return;
 
     /* Negative rx/ry values are invalid declarations; treat them as unspecified. */
-    rx_valid = rect->got_rx && rx >= 0.;
-    ry_valid = rect->got_ry && ry >= 0.;
+    rx_valid = geometry[4].factor != 'a';
+    ry_valid = geometry[5].factor != 'a';
     if (!rx_valid && !ry_valid) {
         rx = 0.;
         ry = 0.;
@@ -451,175 +486,88 @@ static void _rsvg_node_rect_draw(RsvgNode* self, RsvgDrawingCtx* ctx, int domina
 
     path = rsvg_path_builder_finish(&builder);
 
-    rsvg_state_reinherit_top(ctx, self->state, dominate);
     rsvg_render_path(ctx, path);
     rsvg_cairo_path_destroy(path);
 }
 
 RsvgNode* rsvg_new_rect(void) {
-    RsvgNodeRect* rect;
-    rect = g_new(RsvgNodeRect, 1);
-    _rsvg_node_init(&rect->super, RSVG_NODE_TYPE_RECT);
-    rect->super.draw = _rsvg_node_rect_draw;
-    rect->super.set_atts = _rsvg_node_rect_set_atts;
-    rect->x = rect->y = rect->w = rect->h = rect->rx = rect->ry = _rsvg_css_parse_length("0");
-    rect->got_rx = rect->got_ry = FALSE;
-    return &rect->super;
+    RsvgNode* node = basic_shape_new(RSVG_NODE_TYPE_RECT, rect_names, G_N_ELEMENTS(rect_names));
+    node->draw = _rsvg_node_rect_draw;
+    return node;
 }
 
-struct _RsvgNodeCircle {
-    RsvgNode super;
-    RsvgLength cx, cy, r;
-};
-
-typedef struct _RsvgNodeCircle RsvgNodeCircle;
-
-static void _rsvg_node_circle_set_atts(RsvgNode* self, RsvgHandle* ctx, RsvgPropertyBag* atts) {
-    const char *klazz = NULL, *id = NULL, *value;
-    RsvgNodeCircle* circle = (RsvgNodeCircle*)self;
-
-    if (rsvg_property_bag_size(atts)) {
-        if ((value = rsvg_property_bag_lookup(atts, "cx")))
-            circle->cx = _rsvg_css_parse_length(value);
-        if ((value = rsvg_property_bag_lookup(atts, "cy")))
-            circle->cy = _rsvg_css_parse_length(value);
-        if ((value = rsvg_property_bag_lookup(atts, "r")))
-            circle->r = _rsvg_css_parse_length(value);
-        if ((value = rsvg_property_bag_lookup(atts, "class")))
-            klazz = value;
-        if ((value = rsvg_property_bag_lookup(atts, "id"))) {
-            id = value;
-            rsvg_defs_register_name(ctx->priv->defs, value, self);
-        }
-
-        rsvg_parse_style_attrs(ctx, self->state, "circle", klazz, id, atts);
-    }
-}
-
-static void _rsvg_node_circle_draw(RsvgNode* self, RsvgDrawingCtx* ctx, int dominate) {
-    cairo_path_t* path;
-    RsvgNodeCircle* circle = (RsvgNodeCircle*)self;
-    double cx, cy, r;
+static void draw_ellipse(RsvgDrawingCtx* ctx, double cx, double cy, double rx, double ry) {
     RsvgPathBuilder builder;
-
-    cx = _rsvg_css_normalize_length(&circle->cx, ctx, 'h');
-    cy = _rsvg_css_normalize_length(&circle->cy, ctx, 'v');
-    r = _rsvg_css_normalize_length(&circle->r, ctx, 'o');
-
-    if (r <= 0)
-        return;
-
-    /* approximate a circle using 4 bezier curves */
-
-    rsvg_path_builder_init(&builder, 19);
-
-    rsvg_path_builder_move_to(&builder, cx + r, cy);
-
-    rsvg_path_builder_curve_to(&builder, cx + r, cy + r * RSVG_ARC_MAGIC, cx + r * RSVG_ARC_MAGIC, cy + r, cx, cy + r);
-
-    rsvg_path_builder_curve_to(&builder, cx - r * RSVG_ARC_MAGIC, cy + r, cx - r, cy + r * RSVG_ARC_MAGIC, cx - r, cy);
-
-    rsvg_path_builder_curve_to(&builder, cx - r, cy - r * RSVG_ARC_MAGIC, cx - r * RSVG_ARC_MAGIC, cy - r, cx, cy - r);
-
-    rsvg_path_builder_curve_to(&builder, cx + r * RSVG_ARC_MAGIC, cy - r, cx + r, cy - r * RSVG_ARC_MAGIC, cx + r, cy);
-
-    rsvg_path_builder_close_path(&builder);
-
-    path = rsvg_path_builder_finish(&builder);
-
-    rsvg_state_reinherit_top(ctx, self->state, dominate);
-    rsvg_render_path(ctx, path);
-    rsvg_cairo_path_destroy(path);
-}
-
-RsvgNode* rsvg_new_circle(void) {
-    RsvgNodeCircle* circle;
-    circle = g_new(RsvgNodeCircle, 1);
-    _rsvg_node_init(&circle->super, RSVG_NODE_TYPE_CIRCLE);
-    circle->super.draw = _rsvg_node_circle_draw;
-    circle->super.set_atts = _rsvg_node_circle_set_atts;
-    circle->cx = circle->cy = circle->r = _rsvg_css_parse_length("0");
-    return &circle->super;
-}
-
-struct _RsvgNodeEllipse {
-    RsvgNode super;
-    RsvgLength cx, cy, rx, ry;
-};
-
-typedef struct _RsvgNodeEllipse RsvgNodeEllipse;
-
-static void _rsvg_node_ellipse_set_atts(RsvgNode* self, RsvgHandle* ctx, RsvgPropertyBag* atts) {
-    const char *klazz = NULL, *id = NULL, *value;
-    RsvgNodeEllipse* ellipse = (RsvgNodeEllipse*)self;
-
-    if (rsvg_property_bag_size(atts)) {
-        if ((value = rsvg_property_bag_lookup(atts, "cx")))
-            ellipse->cx = _rsvg_css_parse_length(value);
-        if ((value = rsvg_property_bag_lookup(atts, "cy")))
-            ellipse->cy = _rsvg_css_parse_length(value);
-        if ((value = rsvg_property_bag_lookup(atts, "rx")))
-            ellipse->rx = _rsvg_css_parse_length(value);
-        if ((value = rsvg_property_bag_lookup(atts, "ry")))
-            ellipse->ry = _rsvg_css_parse_length(value);
-        if ((value = rsvg_property_bag_lookup(atts, "class")))
-            klazz = value;
-        if ((value = rsvg_property_bag_lookup(atts, "id"))) {
-            id = value;
-            rsvg_defs_register_name(ctx->priv->defs, value, self);
-        }
-
-        rsvg_parse_style_attrs(ctx, self->state, "ellipse", klazz, id, atts);
-    }
-}
-
-static void _rsvg_node_ellipse_draw(RsvgNode* self, RsvgDrawingCtx* ctx, int dominate) {
-    RsvgNodeEllipse* ellipse = (RsvgNodeEllipse*)self;
     cairo_path_t* path;
-    double cx, cy, rx, ry;
-    RsvgPathBuilder builder;
-
-    cx = _rsvg_css_normalize_length(&ellipse->cx, ctx, 'h');
-    cy = _rsvg_css_normalize_length(&ellipse->cy, ctx, 'v');
-    rx = _rsvg_css_normalize_length(&ellipse->rx, ctx, 'h');
-    ry = _rsvg_css_normalize_length(&ellipse->ry, ctx, 'v');
-
-    if (rx <= 0 || ry <= 0)
-        return;
-
-    /* approximate an ellipse using 4 bezier curves */
+    /* approximate the equivalent clockwise path using 4 bezier curves */
 
     rsvg_path_builder_init(&builder, 19);
 
     rsvg_path_builder_move_to(&builder, cx + rx, cy);
 
-    rsvg_path_builder_curve_to(&builder, cx + rx, cy - RSVG_ARC_MAGIC * ry, cx + RSVG_ARC_MAGIC * rx, cy - ry, cx,
-                               cy - ry);
-
-    rsvg_path_builder_curve_to(&builder, cx - RSVG_ARC_MAGIC * rx, cy - ry, cx - rx, cy - RSVG_ARC_MAGIC * ry, cx - rx,
-                               cy);
-
-    rsvg_path_builder_curve_to(&builder, cx - rx, cy + RSVG_ARC_MAGIC * ry, cx - RSVG_ARC_MAGIC * rx, cy + ry, cx,
+    rsvg_path_builder_curve_to(&builder, cx + rx, cy + ry * RSVG_ARC_MAGIC, cx + rx * RSVG_ARC_MAGIC, cy + ry, cx,
                                cy + ry);
 
-    rsvg_path_builder_curve_to(&builder, cx + RSVG_ARC_MAGIC * rx, cy + ry, cx + rx, cy + RSVG_ARC_MAGIC * ry, cx + rx,
+    rsvg_path_builder_curve_to(&builder, cx - rx * RSVG_ARC_MAGIC, cy + ry, cx - rx, cy + ry * RSVG_ARC_MAGIC, cx - rx,
+                               cy);
+
+    rsvg_path_builder_curve_to(&builder, cx - rx, cy - ry * RSVG_ARC_MAGIC, cx - rx * RSVG_ARC_MAGIC, cy - ry, cx,
+                               cy - ry);
+
+    rsvg_path_builder_curve_to(&builder, cx + rx * RSVG_ARC_MAGIC, cy - ry, cx + rx, cy - ry * RSVG_ARC_MAGIC, cx + rx,
                                cy);
 
     rsvg_path_builder_close_path(&builder);
 
     path = rsvg_path_builder_finish(&builder);
 
-    rsvg_state_reinherit_top(ctx, self->state, dominate);
     rsvg_render_path(ctx, path);
     rsvg_cairo_path_destroy(path);
 }
 
+static void _rsvg_node_circle_draw(RsvgNode* self, RsvgDrawingCtx* ctx, int dominate) {
+    const RsvgLength* geometry = ((BasicShape*)self)->effective;
+    double cx, cy, r;
+
+    rsvg_state_reinherit_top(ctx, self->state, dominate);
+    cx = _rsvg_css_normalize_length(&geometry[0], ctx, 'h');
+    cy = _rsvg_css_normalize_length(&geometry[1], ctx, 'v');
+    r = _rsvg_css_normalize_length(&geometry[2], ctx, 'o');
+
+    if (r <= 0)
+        return;
+
+    draw_ellipse(ctx, cx, cy, r, r);
+}
+
+RsvgNode* rsvg_new_circle(void) {
+    RsvgNode* node = basic_shape_new(RSVG_NODE_TYPE_CIRCLE, circle_names, G_N_ELEMENTS(circle_names));
+    node->draw = _rsvg_node_circle_draw;
+    return node;
+}
+
+static void _rsvg_node_ellipse_draw(RsvgNode* self, RsvgDrawingCtx* ctx, int dominate) {
+    const RsvgLength* geometry = ((BasicShape*)self)->effective;
+    double cx, cy, rx, ry;
+
+    rsvg_state_reinherit_top(ctx, self->state, dominate);
+    cx = _rsvg_css_normalize_length(&geometry[0], ctx, 'h');
+    cy = _rsvg_css_normalize_length(&geometry[1], ctx, 'v');
+    rx = _rsvg_css_normalize_length(&geometry[2], ctx, 'h');
+    ry = _rsvg_css_normalize_length(&geometry[3], ctx, 'v');
+
+    if (geometry[2].factor == 'a')
+        rx = ry;
+    else if (geometry[3].factor == 'a')
+        ry = rx;
+    if (rx <= 0 || ry <= 0)
+        return;
+
+    draw_ellipse(ctx, cx, cy, rx, ry);
+}
+
 RsvgNode* rsvg_new_ellipse(void) {
-    RsvgNodeEllipse* ellipse;
-    ellipse = g_new(RsvgNodeEllipse, 1);
-    _rsvg_node_init(&ellipse->super, RSVG_NODE_TYPE_ELLIPSE);
-    ellipse->super.draw = _rsvg_node_ellipse_draw;
-    ellipse->super.set_atts = _rsvg_node_ellipse_set_atts;
-    ellipse->cx = ellipse->cy = ellipse->rx = ellipse->ry = _rsvg_css_parse_length("0");
-    return &ellipse->super;
+    RsvgNode* node = basic_shape_new(RSVG_NODE_TYPE_ELLIPSE, ellipse_names, G_N_ELEMENTS(ellipse_names));
+    node->draw = _rsvg_node_ellipse_draw;
+    return node;
 }

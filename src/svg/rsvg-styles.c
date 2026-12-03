@@ -501,6 +501,10 @@ void rsvg_parse_style_pair(RsvgHandle* ctx,
     if (is_baseline_shift && !rsvg_css_parse_baseline_shift(value, &shift))
         return;
 
+    RsvgGeometryKind geometry = rsvg_geometry_kind(name);
+    if (geometry != RSVG_GEOMETRY_NONE && !rsvg_parse_geometry_length(geometry, value, FALSE, &shift))
+        return;
+
     data = g_hash_table_lookup(state->styles, name);
     if (data && style_priority(data->origin, data->important) > style_priority(origin, important))
         return;

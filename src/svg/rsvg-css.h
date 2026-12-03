@@ -65,6 +65,16 @@ G_GNUC_INTERNAL
 guint32 rsvg_css_parse_color_with_alpha(const char* str, gboolean* inherit, double* alpha);
 G_GNUC_INTERNAL
 double rsvg_css_parse_angle(const char* str);
+typedef enum {
+    RSVG_GEOMETRY_NONE,
+    RSVG_GEOMETRY_POSITION,
+    RSVG_GEOMETRY_RADIUS,
+    RSVG_GEOMETRY_AUTO_SIZE
+} RsvgGeometryKind;
+G_GNUC_INTERNAL
+RsvgGeometryKind rsvg_geometry_kind(const char* name);
+G_GNUC_INTERNAL
+gboolean rsvg_parse_geometry_length(RsvgGeometryKind kind, const char* str, gboolean attribute, RsvgLength* out);
 G_GNUC_INTERNAL
 gboolean rsvg_css_parse_baseline_shift(const char* str, RsvgLength* shift);
 G_GNUC_INTERNAL

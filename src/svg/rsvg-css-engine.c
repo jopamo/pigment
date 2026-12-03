@@ -109,6 +109,10 @@ void rsvg_css_define_style(GHashTable* css_props,
     if (g_str_equal(style_name, "baseline-shift") && !rsvg_css_parse_baseline_shift(style_value, &shift))
         return;
 
+    RsvgGeometryKind geometry = rsvg_geometry_kind(style_name);
+    if (geometry != RSVG_GEOMETRY_NONE && !rsvg_parse_geometry_length(geometry, style_value, FALSE, &shift))
+        return;
+
     styles = g_hash_table_lookup(css_props, selector);
     if (styles == NULL) {
         styles = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, (GDestroyNotify)rsvg_style_value_data_free);
