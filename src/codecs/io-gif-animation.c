@@ -345,9 +345,11 @@ static gboolean composite_frame(GdkPixbufGifAnim* anim, GdkPixbufFrame* frame, g
         if (!g_size_checked_mul(&capacity, frame->width, rows))
             goto out;
         capacity -= frame->width - width;
-        /* Starting with literals, each code can extend a phrase by at most one
-         * index. A phrase also cannot exceed the number of dictionary slots. */
-        capacity = MIN(capacity, codes * MIN(codes, 1u << LZW_CODE_MAX));
+        /* The ith code can produce at most i indices: the first phrase is a
+         * literal and each new entry extends an older one by one index. Once
+         * the nonliteral slots are full, the maximum phrase length is fixed. */
+        guint64 longest = MIN(codes, (1u << LZW_CODE_MAX) - (1u << frame->lzw_code_size) - 1);
+        capacity = MIN(capacity, longest * (longest + 1) / 2 + (codes - longest) * longest);
         index_buffer = g_try_malloc(capacity);
         if (index_buffer == NULL)
             goto out;
