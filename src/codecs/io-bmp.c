@@ -923,8 +923,6 @@ static void OneLine1(struct bmp_progressive_state* context) {
 
 static void OneLine(struct bmp_progressive_state* context) {
     context->BufferDone = 0;
-    if (context->Lines >= context->Header.height)
-        return;
 
     if (context->Type == 32)
         OneLine32(context);
@@ -942,6 +940,8 @@ static void OneLine(struct bmp_progressive_state* context) {
         g_assert_not_reached();
 
     context->Lines++;
+    if (context->Lines == context->Header.height)
+        context->read_state = READ_STATE_DONE;
 
     (*context->updated_func)(
         context->pixbuf, 0,
@@ -1126,12 +1126,10 @@ static gboolean gdk_pixbuf__bmp_image_load_increment(gpointer data, const guchar
 
     gint BytesToCopy;
 
-    if (context->read_state == READ_STATE_DONE)
-        return TRUE;
-    else if (context->read_state == READ_STATE_ERROR)
+    if (context->read_state == READ_STATE_ERROR)
         return FALSE;
 
-    while (size > 0) {
+    while (size > 0 && context->read_state != READ_STATE_DONE) {
         /* Discard the gap between the palette or header and the pixel data
            before any of it is buffered. */
         if (context->read_state == READ_STATE_DATA && context->BufferPadding != 0) {
@@ -1185,10 +1183,6 @@ static gboolean gdk_pixbuf__bmp_image_load_increment(gpointer data, const guchar
                     return FALSE;
 
                 break;
-            case READ_STATE_DONE:
-                return TRUE;
-                break;
-
             default:
                 g_assert_not_reached();
         }
