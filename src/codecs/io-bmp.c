@@ -85,7 +85,8 @@ struct bmp_progressive_state {
     guint Lines; /* # of finished lines */
 
     guchar* buff;
-    guint BufferSize;
+    guint BufferSize; /* Bytes needed to finish this header, palette or row. */
+    guint BufferCapacity;
     guint BufferPadding;
     guint BufferDone;
 
@@ -148,6 +149,9 @@ static gboolean grow_buffer(struct bmp_progressive_state* State, GError** error)
         return FALSE;
     }
 
+    if (State->BufferSize <= State->BufferCapacity)
+        return TRUE;
+
     tmp = g_try_realloc(State->buff, State->BufferSize);
 
     if (!tmp) {
@@ -158,6 +162,7 @@ static gboolean grow_buffer(struct bmp_progressive_state* State, GError** error)
     }
 
     State->buff = tmp;
+    State->BufferCapacity = State->BufferSize;
     return TRUE;
 }
 
