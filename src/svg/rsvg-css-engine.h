@@ -21,10 +21,20 @@ typedef struct {
     void (*release)(void*, void*);
 } RsvgCssAllocator;
 
+/* Entries in the atom index and the declaration map share a sheet lifetime. */
+typedef struct {
+    GHashTable* declarations;
+    GHashTable* atoms;
+    unsigned kinds;
+} RsvgCssSheet;
+
+/* Invalid in UTF-8, so decoded CSS identifiers can never contain the separator. */
+#define RSVG_SELECTOR_SEPARATOR 0xff
+
 struct _RsvgCssEngine {
     RsvgHandle* ctx;
-    GHashTable* doc_css_props;
-    GHashTable* user_css_props;
+    RsvgCssSheet* doc_sheet;
+    RsvgCssSheet* user_sheet;
     /* Conservative retained-style charges across document style elements.
        A replacement sheet is charged while the old user sheet is still live. */
     size_t doc_retained, user_retained;
@@ -37,8 +47,21 @@ struct _RsvgCssEngine {
 #define RSVG_MAX_CSS_SELECTOR_LENGTH 512
 
 G_GNUC_INTERNAL
+RsvgCssSheet* rsvg_css_sheet_new(void);
+G_GNUC_INTERNAL
+void rsvg_css_sheet_free(RsvgCssSheet* sheet);
+G_GNUC_INTERNAL
+void rsvg_css_sheet_add_selector(RsvgCssSheet* sheet, const char* key, GHashTable* declarations);
+G_GNUC_INTERNAL
+void rsvg_css_apply_matching(RsvgCssEngine* engine,
+                             RsvgState* state,
+                             const char* tag,
+                             const char* klass,
+                             const char* id);
+
+G_GNUC_INTERNAL
 gboolean rsvg_css_engine_parse_into_props(RsvgCssEngine* engine,
-                                          GHashTable* props,
+                                          RsvgCssSheet* sheet,
                                           const char* data,
                                           size_t len,
                                           gboolean emit_warnings);
@@ -47,7 +70,7 @@ G_GNUC_INTERNAL
 gboolean rsvg_css_parse_inline(RsvgCssEngine* engine, RsvgState* state, const char* str);
 
 G_GNUC_INTERNAL
-void rsvg_css_define_style(GHashTable* css_props,
+void rsvg_css_define_style(RsvgCssSheet* sheet,
                            const gchar* selector,
                            const gchar* style_name,
                            const gchar* style_value,

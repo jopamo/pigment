@@ -8,6 +8,7 @@ lib_sources = files(
   'rsvg-cairo-render.c',
   'rsvg-cond.c',
   'rsvg-css-engine.c',
+  'rsvg-css-match.c',
   'rsvg-css-engine-native.c',
   'rsvg-css.c',
   'rsvg-defs.c',

@@ -12,7 +12,7 @@
 
 typedef struct {
     RsvgCssEngine* engine;
-    GHashTable* props;
+    RsvgCssSheet* sheet;
     GHashTable* imports; /* active URI keys, not a resource cache */
     size_t input_left, memory_left, work_left, tokens_left;
     size_t rules, declarations;
@@ -412,17 +412,18 @@ static gboolean import_sheet(ParseSession* session,
     return ok;
 }
 
-/* Pigment stores one optional tag, class and id in that order, regardless
- * of CSS spelling order. A skipped selector has length zero; a resource
- * failure rejects the sheet. All token spans stay borrowed until the copy. */
+/* The configured limit counts cooked CSS bytes. One discriminator and
+ * separator per term also fit in this scratch representation. */
+#define SELECTOR_CAPACITY (2 * RSVG_MAX_CSS_SELECTOR_LENGTH + 2)
+
 static gboolean selector_key(ParseSession* session,
                              SheetTokens* tokens,
                              size_t first,
                              size_t after,
-                             char key[RSVG_MAX_CSS_SELECTOR_LENGTH + 1],
+                             char key[SELECTOR_CAPACITY],
                              size_t* length) {
-    lxa2_span parts[3] = {0}; /* tag, class, id */
-    gboolean dot = FALSE, started = FALSE, trailing = FALSE, universal = FALSE;
+    size_t used = 0, css_bytes = 0;
+    gboolean started = FALSE, trailing = FALSE, dot = FALSE;
     *length = 0;
     for (size_t at = first; at < after; at++) {
         SheetToken t;
@@ -437,56 +438,39 @@ static gboolean selector_key(ParseSession* session,
         }
         if (trailing || (dot && t.kind != LXA2_CSS_IDENT))
             return TRUE;
-        if (t.kind == LXA2_CSS_IDENT && (dot ? !parts[1].size : !started)) {
-            parts[dot ? 1 : 0] = text;
+        char kind;
+        if (t.kind == LXA2_CSS_IDENT && (dot || !started)) {
+            kind = dot ? '.' : ':';
             dot = FALSE;
         }
-        else if (t.kind == LXA2_CSS_HASH && (t.flags & LXA2_CSS_ID_HASH) && !parts[2].size) {
-            parts[2] = text;
-        }
+        else if (t.kind == LXA2_CSS_HASH && (t.flags & LXA2_CSS_ID_HASH))
+            kind = '#';
         else if (t.kind == LXA2_CSS_DELIM && t.detail == '.') {
-            dot = TRUE;
+            started = dot = TRUE;
+            continue;
         }
         else if (t.kind == LXA2_CSS_DELIM && t.detail == '*' && !started) {
-            universal = TRUE;
+            started = TRUE;
+            continue; /* implicit in every compound */
         }
-        else {
+        else
             return TRUE;
-        }
         started = TRUE;
+        css_bytes += text.size + (kind != ':'); /* bounded by the sheet byte/token limits */
+        if (css_bytes > RSVG_MAX_CSS_SELECTOR_LENGTH)
+            continue;
+        if (used)
+            key[used++] = (char)RSVG_SELECTOR_SEPARATOR;
+        key[used++] = kind;
+        memcpy(key + used, text.data, text.size);
+        used += text.size;
     }
     if (!started || dot)
         return TRUE;
-    if (universal && !parts[1].size && !parts[2].size) {
-        memcpy(key, "*", 2);
-        *length = 1;
-        return TRUE;
-    }
-    /* Reject ambiguous cooked names before the size limit: invalid selectors
-     * are ignored, whereas an otherwise usable overlong key fails the sheet. */
-    for (size_t part = 0; part < 2; part++) {
-        if (!take(&session->work_left, parts[part].size))
-            return FALSE;
-        for (size_t i = 0; i < parts[part].size; i++) {
-            char c = parts[part].data[i];
-            if (c == '#' || (!part && (c == '.' || c == '*')))
-                return TRUE;
-        }
-    }
-    size_t used = 0;
-    for (size_t part = 0; part < G_N_ELEMENTS(parts); part++) {
-        if (!parts[part].size)
-            continue;
-        if (part) {
-            if (used == RSVG_MAX_CSS_SELECTOR_LENGTH)
-                return FALSE;
-            key[used++] = part == 1 ? '.' : '#';
-        }
-        if (parts[part].size > RSVG_MAX_CSS_SELECTOR_LENGTH - used)
-            return FALSE;
-        memcpy(key + used, parts[part].data, parts[part].size);
-        used += parts[part].size;
-    }
+    if (css_bytes > RSVG_MAX_CSS_SELECTOR_LENGTH)
+        return FALSE;
+    if (!used)
+        key[used++] = '*';
     key[used] = 0;
     *length = used;
     return TRUE;
@@ -786,7 +770,7 @@ static gboolean prepare_keys(ParseSession* session,
                              SheetTokens* tokens,
                              const SheetRule* rule,
                              const Scratch* commas,
-                             char single[RSVG_MAX_CSS_SELECTOR_LENGTH + 1],
+                             char single[SELECTOR_CAPACITY],
                              size_t* single_length,
                              Scratch* packed) {
     size_t first = rule->first;
@@ -815,7 +799,7 @@ static gboolean emit_rule(ParseSession* session,
     Scratch commas = {session, sizeof(size_t)};
     size_t selector_count = rule->first < rule->end;
     PropertyText value = {.overflow = {session, 1}};
-    char single[RSVG_MAX_CSS_SELECTOR_LENGTH + 1];
+    char single[SELECTOR_CAPACITY];
     size_t single_length = 0;
     Scratch packed = {session, 1};
     gboolean ok = FALSE;
@@ -856,7 +840,16 @@ static gboolean emit_rule(ParseSession* session,
             /* Estimate retained hash/strings overhead before publishing. */
             size_t charge, next_retained;
             size_t current = session->document_sheet ? session->engine->doc_retained : session->new_user_retained;
-            if (!g_size_checked_add(&charge, key_length, name.size) ||
+            /* Worst case each term owns a fresh indexed atom, a pointer in
+             * the plan, and backing hash capacity. Charge before insertion. */
+            size_t index_charge = 0;
+            if (!g_hash_table_contains(session->sheet->declarations, key)) {
+                index_charge = key_length + 128;
+                for (size_t j = 0; j < key_length; j++)
+                    if ((guchar)key[j] == RSVG_SELECTOR_SEPARATOR)
+                        index_charge += 128;
+            }
+            if (!g_size_checked_add(&charge, index_charge + key_length, name.size) ||
                 !g_size_checked_add(&charge, charge, value.length) || !g_size_checked_add(&charge, charge, 512) ||
                 !g_size_checked_add(&next_retained, current, charge) || !take(&session->memory_left, charge))
                 goto done;
@@ -868,7 +861,7 @@ static gboolean emit_rule(ParseSession* session,
                 property = g_strndup((const char*)name.data, name.size);
                 fold_property_name(property, name.size);
             }
-            rsvg_css_define_style(session->props, key, property, value.text, decl->important, session->source_order);
+            rsvg_css_define_style(session->sheet, key, property, value.text, decl->important, session->source_order);
         }
     }
     ok = TRUE;
@@ -1008,7 +1001,7 @@ gboolean rsvg_css_parse_inline(RsvgCssEngine* engine, RsvgState* state, const ch
 }
 
 gboolean rsvg_css_engine_parse_into_props(RsvgCssEngine* engine,
-                                          GHashTable* props,
+                                          RsvgCssSheet* sheet,
                                           const char* data,
                                           size_t length,
                                           gboolean emit_warnings) {
@@ -1019,7 +1012,7 @@ gboolean rsvg_css_engine_parse_into_props(RsvgCssEngine* engine,
     gboolean ok;
     size_t carried;
     if (!length) {
-        if (props != engine->doc_css_props)
+        if (sheet != engine->doc_sheet)
             engine->user_retained = 0;
         return TRUE;
     }
@@ -1032,10 +1025,10 @@ gboolean rsvg_css_engine_parse_into_props(RsvgCssEngine* engine,
         !take(&session.memory_left, carried))
         return FALSE;
     session.engine = engine;
-    session.document_sheet = props == engine->doc_css_props;
+    session.document_sheet = sheet == engine->doc_sheet;
     session.document_order = session.document_sheet ? rsvg_css_engine_document_order(engine) : NULL;
     session.source_order = session.document_order ? *session.document_order : 0;
-    session.props = props;
+    session.sheet = sheet;
     session.imports = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
     ok = parse_sheet(&session, data, length, 0);
     if (ok && !session.document_sheet)
