@@ -15,7 +15,7 @@ typedef struct {
 struct _Plan {
     Plan* next;
     GHashTable* declarations; /* borrowed from sheet */
-    guint specificity, count;
+    guint specificity, subject_count, count;
     Atom* required[]; /* subject already matched */
 };
 
@@ -45,14 +45,25 @@ void rsvg_css_sheet_free(RsvgCssSheet* sheet) {
     g_free(sheet);
 }
 
+/* Separators in the compiled right-to-left test sequence; neither can be
+ * an interned atom. */
+static Atom child, descendant;
+
 void rsvg_css_sheet_add_selector(RsvgCssSheet* sheet, const char* key, GHashTable* declarations) {
-    /* Each class/ID costs at least two selector bytes. There is at most one tag. */
-    Atom* terms[1 + RSVG_MAX_CSS_SELECTOR_LENGTH / 2];
-    guint count = 0, anchor = 0, rank = 0, specificity = 0;
+    /* Every emitted term or relation costs at least one cooked CSS byte. */
+    Atom* terms[RSVG_MAX_CSS_SELECTOR_LENGTH];
+    guint count = 0, anchor = 0, subject_start = 0, rank = 0, specificity = 0;
     char part[RSVG_MAX_CSS_SELECTOR_LENGTH + 2];
     for (const char* p = key; *p;) {
         const char* end = strchr(p, RSVG_SELECTOR_SEPARATOR);
         size_t len = end ? (size_t)(end - p) : strlen(p);
+        if (*p == '>' || *p == ' ') {
+            terms[count++] = *p == '>' ? &child : &descendant;
+            subject_start = count;
+            rank = 0;
+            p = end + 1; /* never a trailing relation */
+            continue;
+        }
         memcpy(part, p, len);
         part[len] = 0;
         guint kind = *p == '#' ? ID : *p == '.' ? CLASS : *p == ':' ? TAG : UNIVERSAL;
@@ -81,9 +92,12 @@ void rsvg_css_sheet_add_selector(RsvgCssSheet* sheet, const char* key, GHashTabl
     plan->declarations = declarations;
     plan->specificity = specificity;
     plan->count = 0;
-    for (guint i = 0; i < count; i++)
+    for (guint i = subject_start; i < count; i++)
         if (terms[i] != subject)
             plan->required[plan->count++] = terms[i];
+    plan->subject_count = plan->count;
+    while (subject_start > 0)
+        plan->required[plan->count++] = terms[--subject_start];
     subject->subjects = plan;
     g_hash_table_insert(sheet->declarations, g_strdup(key), declarations);
 }
@@ -147,12 +161,90 @@ static gint compare_styles(gconstpointer a, gconstpointer b) {
     return 0;
 }
 
-static void collect(GArray** values, const Present* set, Atom* subject, RsvgStyleOrigin origin) {
+static void identify(const RsvgCssSheet* sheet, const RsvgNode* node, Present* set) {
+    const char *tag = node->name, *klass = node->klass, *id = node->id;
+    if (sheet->kinds & UNIVERSAL)
+        record(set, g_hash_table_lookup(sheet->atoms, "*"));
+    if ((sheet->kinds & TAG) && tag)
+        probe(sheet, set, ':', tag, strlen(tag));
+    if ((sheet->kinds & ID) && id)
+        probe(sheet, set, '#', id, strlen(id));
+    if ((sheet->kinds & CLASS) && klass) {
+        const char* p = klass;
+        while (*p) {
+            while (g_ascii_isspace(*p))
+                p++;
+            const char* start = p;
+            while (*p && !g_ascii_isspace(*p))
+                p++;
+            if (start != p)
+                probe(sheet, set, '.', start, p - start);
+        }
+    }
+}
+
+typedef struct {
+    const RsvgCssSheet* sheet;
+    const RsvgNode* next;
+    GArray* levels; /* populated only after a matching relational subject */
+} Ancestors;
+
+static const Present* ancestor_at(Ancestors* ancestors, guint depth) {
+    if (ancestors->levels && depth < ancestors->levels->len)
+        return &g_array_index(ancestors->levels, Present, depth);
+    /* Callers visit new levels sequentially. */
+    if (!ancestors->next)
+        return NULL;
+    if (!ancestors->levels)
+        ancestors->levels = g_array_new(FALSE, FALSE, sizeof(Present));
+    Present level = {0};
+    identify(ancestors->sheet, ancestors->next, &level);
+    ancestors->next = ancestors->next->parent;
+    g_array_append_val(ancestors->levels, level);
+    return &g_array_index(ancestors->levels, Present, depth);
+}
+
+/* Match whole child chains, nearest first. Once a chain matches, a more
+ * distant occurrence could only remove ancestor choices for the next chain.
+ * No recursion/backtracking across descendant combinators. */
+static gboolean matches_ancestry(Ancestors* ancestors, const Plan* plan) {
+    guint i = plan->subject_count, depth = 0;
+    while (i < plan->count) {
+        gboolean search = plan->required[i++] == &descendant;
+        guint chain = i, start = depth;
+        for (;;) {
+            const Present* level = ancestor_at(ancestors, depth);
+            if (!level)
+                return FALSE;
+            Atom* term = plan->required[i];
+            if (!contains(level, term)) {
+                if (!search)
+                    return FALSE;
+                i = chain;
+                depth = ++start;
+                continue;
+            }
+            if (++i == plan->count)
+                return TRUE;
+            if (plan->required[i] == &descendant) {
+                depth++;
+                break;
+            }
+            if (plan->required[i] == &child) {
+                depth++;
+                i++;
+            }
+        }
+    }
+    return TRUE;
+}
+
+static void collect(GArray** values, const Present* set, Atom* subject, RsvgStyleOrigin origin, Ancestors* ancestors) {
     for (Plan* plan = subject->subjects; plan; plan = plan->next) {
         guint i = 0;
-        while (i < plan->count && contains(set, plan->required[i]))
+        while (i < plan->subject_count && contains(set, plan->required[i]))
             i++;
-        if (i != plan->count)
+        if (i != plan->subject_count || (i < plan->count && !matches_ancestry(ancestors, plan)))
             continue;
         if (!*values)
             *values = g_array_new(FALSE, FALSE, sizeof(MatchedStyle));
@@ -166,60 +258,42 @@ static void collect(GArray** values, const Present* set, Atom* subject, RsvgStyl
     }
 }
 
-static void match_sheet(const RsvgCssSheet* sheet,
-                        RsvgStyleOrigin origin,
-                        const char* tag,
-                        const char* klass,
-                        const char* id,
-                        GArray** values) {
+static void match_sheet(const RsvgCssSheet* sheet, RsvgStyleOrigin origin, const RsvgNode* node, GArray** values) {
     Present set = {0};
-    if (sheet->kinds & UNIVERSAL)
-        record(&set, g_hash_table_lookup(sheet->atoms, "*"));
-    if ((sheet->kinds & TAG) && tag)
-        probe(sheet, &set, ':', tag, strlen(tag));
-    if ((sheet->kinds & ID) && id)
-        probe(sheet, &set, '#', id, strlen(id));
-    if ((sheet->kinds & CLASS) && klass) {
-        const char* p = klass;
-        while (*p) {
-            while (g_ascii_isspace(*p))
-                p++;
-            const char* start = p;
-            while (*p && !g_ascii_isspace(*p))
-                p++;
-            if (start != p)
-                probe(sheet, &set, '.', start, p - start);
-        }
-    }
+    identify(sheet, node, &set);
+    Ancestors ancestors = {.sheet = sheet, .next = node->parent};
     if (set.overflow) {
         GHashTableIter iter;
         gpointer atom;
         g_hash_table_iter_init(&iter, set.overflow);
         while (g_hash_table_iter_next(&iter, &atom, NULL))
-            collect(values, &set, atom, origin);
+            collect(values, &set, atom, origin, &ancestors);
         g_hash_table_destroy(set.overflow);
     }
     else
         for (guint i = 0; i < set.count; i++)
-            collect(values, &set, set.local[i], origin);
+            collect(values, &set, set.local[i], origin, &ancestors);
+    if (ancestors.levels) {
+        for (guint i = 0; i < ancestors.levels->len; i++)
+            g_clear_pointer(&g_array_index(ancestors.levels, Present, i).overflow, g_hash_table_destroy);
+        g_array_free(ancestors.levels, TRUE);
+    }
 }
 
-void rsvg_css_apply_matching(RsvgCssEngine* engine,
-                             RsvgState* state,
-                             const char* tag,
-                             const char* klass,
-                             const char* id) {
+void rsvg_css_apply_matching(RsvgCssEngine* engine, RsvgNode* node) {
+    if (!node->name)
+        return; /* character data is not a selector subject */
     GArray* values = NULL;
     if (engine->doc_sheet->kinds)
-        match_sheet(engine->doc_sheet, RSVG_STYLE_ORIGIN_AUTHOR, tag, klass, id, &values);
+        match_sheet(engine->doc_sheet, RSVG_STYLE_ORIGIN_AUTHOR, node, &values);
     if (engine->user_sheet->kinds)
-        match_sheet(engine->user_sheet, RSVG_STYLE_ORIGIN_USER, tag, klass, id, &values);
+        match_sheet(engine->user_sheet, RSVG_STYLE_ORIGIN_USER, node, &values);
     if (values) {
         g_array_sort(values, compare_styles);
         for (guint n = 0; n < values->len; n++) {
             const MatchedStyle* match = &g_array_index(values, MatchedStyle, n);
-            rsvg_parse_style_pair(engine->ctx, state, match->property, match->value->value, match->value->important,
-                                  match->origin);
+            rsvg_parse_style_pair(engine->ctx, node->state, match->property, match->value->value,
+                                  match->value->important, match->origin);
         }
         g_array_free(values, TRUE);
     }

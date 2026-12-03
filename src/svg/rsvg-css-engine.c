@@ -126,7 +126,7 @@ void rsvg_css_engine_apply_styles(RsvgCssEngine* engine, RsvgNode* node, RsvgPro
     if (atts != NULL && rsvg_property_bag_size(atts) > 0)
         rsvg_parse_style_pairs(engine->ctx, state, atts);
 
-    rsvg_css_apply_matching(engine, state, node->name, node->klass, node->id);
+    rsvg_css_apply_matching(engine, node);
 
     if (atts != NULL && rsvg_property_bag_size(atts) > 0) {
         const char* value;

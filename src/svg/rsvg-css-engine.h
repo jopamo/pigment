@@ -53,11 +53,7 @@ void rsvg_css_sheet_free(RsvgCssSheet* sheet);
 G_GNUC_INTERNAL
 void rsvg_css_sheet_add_selector(RsvgCssSheet* sheet, const char* key, GHashTable* declarations);
 G_GNUC_INTERNAL
-void rsvg_css_apply_matching(RsvgCssEngine* engine,
-                             RsvgState* state,
-                             const char* tag,
-                             const char* klass,
-                             const char* id);
+void rsvg_css_apply_matching(RsvgCssEngine* engine, RsvgNode* node);
 
 G_GNUC_INTERNAL
 gboolean rsvg_css_engine_parse_into_props(RsvgCssEngine* engine,

@@ -414,7 +414,20 @@ static gboolean import_sheet(ParseSession* session,
 
 /* The configured limit counts cooked CSS bytes. One discriminator and
  * separator per term also fit in this scratch representation. */
-#define SELECTOR_CAPACITY (2 * RSVG_MAX_CSS_SELECTOR_LENGTH + 2)
+#define SELECTOR_CAPACITY (3 * RSVG_MAX_CSS_SELECTOR_LENGTH + 1)
+
+static void selector_term(char* key, size_t* used, size_t* css_bytes, char kind, lxa2_span text) {
+    *css_bytes += text.size + (kind != ':');
+    if (*css_bytes > RSVG_MAX_CSS_SELECTOR_LENGTH)
+        return; /* finish validation before returning a size failure */
+    if (*used)
+        key[(*used)++] = (char)RSVG_SELECTOR_SEPARATOR;
+    key[(*used)++] = kind;
+    if (text.size) {
+        memcpy(key + *used, text.data, text.size);
+        *used += text.size;
+    }
+}
 
 static gboolean selector_key(ParseSession* session,
                              SheetTokens* tokens,
@@ -423,7 +436,8 @@ static gboolean selector_key(ParseSession* session,
                              char key[SELECTOR_CAPACITY],
                              size_t* length) {
     size_t used = 0, css_bytes = 0;
-    gboolean started = FALSE, trailing = FALSE, dot = FALSE;
+    gboolean started = FALSE, bare_universal = FALSE, dot = FALSE;
+    char relation = 0;
     *length = 0;
     for (size_t at = first; at < after; at++) {
         SheetToken t;
@@ -433,11 +447,25 @@ static gboolean selector_key(ParseSession* session,
         if (t.kind == LXA2_CSS_SPACE) {
             if (dot)
                 return TRUE;
-            trailing = started;
+            if (started && !relation)
+                relation = ' ';
             continue;
         }
-        if (trailing || (dot && t.kind != LXA2_CSS_IDENT))
+        if (dot && t.kind != LXA2_CSS_IDENT)
             return TRUE;
+        if (t.kind == LXA2_CSS_DELIM && t.detail == '>') {
+            if (!started || relation == '>')
+                return TRUE;
+            relation = '>';
+            continue;
+        }
+        if (relation) {
+            if (bare_universal)
+                selector_term(key, &used, &css_bytes, '*', (lxa2_span){0});
+            selector_term(key, &used, &css_bytes, relation, (lxa2_span){0});
+            relation = 0;
+            bare_universal = started = FALSE;
+        }
         char kind;
         if (t.kind == LXA2_CSS_IDENT && (dot || !started)) {
             kind = dot ? '.' : ':';
@@ -450,27 +478,21 @@ static gboolean selector_key(ParseSession* session,
             continue;
         }
         else if (t.kind == LXA2_CSS_DELIM && t.detail == '*' && !started) {
-            started = TRUE;
-            continue; /* implicit in every compound */
+            bare_universal = started = TRUE;
+            continue;
         }
         else
             return TRUE;
         started = TRUE;
-        css_bytes += text.size + (kind != ':'); /* bounded by the sheet byte/token limits */
-        if (css_bytes > RSVG_MAX_CSS_SELECTOR_LENGTH)
-            continue;
-        if (used)
-            key[used++] = (char)RSVG_SELECTOR_SEPARATOR;
-        key[used++] = kind;
-        memcpy(key + used, text.data, text.size);
-        used += text.size;
+        bare_universal = FALSE;
+        selector_term(key, &used, &css_bytes, kind, text);
     }
-    if (!started || dot)
+    if (!started || dot || relation == '>')
         return TRUE;
+    if (bare_universal)
+        selector_term(key, &used, &css_bytes, '*', (lxa2_span){0});
     if (css_bytes > RSVG_MAX_CSS_SELECTOR_LENGTH)
         return FALSE;
-    if (!used)
-        key[used++] = '*';
     key[used] = 0;
     *length = used;
     return TRUE;
