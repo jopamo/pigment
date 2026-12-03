@@ -525,11 +525,11 @@ void rsvg_parse_style_pair(RsvgHandle* ctx,
     }
     else if (g_str_equal(name, "filter")) {
         g_free(state->filter);
-        state->filter = rsvg_get_url_string(value);
+        state->filter = rsvg_get_url_string(value, NULL);
     }
     else if (g_str_equal(name, "mask")) {
         g_free(state->mask);
-        state->mask = rsvg_get_url_string(value);
+        state->mask = rsvg_get_url_string(value, NULL);
     }
     else if (is_baseline_shift) {
         state->has_baseline_shift = TRUE;
@@ -537,7 +537,7 @@ void rsvg_parse_style_pair(RsvgHandle* ctx,
     }
     else if (g_str_equal(name, "clip-path")) {
         g_free(state->clip_path);
-        state->clip_path = rsvg_get_url_string(value);
+        state->clip_path = rsvg_get_url_string(value, NULL);
     }
     else if (g_str_equal(name, "overflow")) {
         if (!g_str_equal(value, "inherit")) {
@@ -807,17 +807,17 @@ void rsvg_parse_style_pair(RsvgHandle* ctx,
     }
     else if (g_str_equal(name, "marker-start")) {
         g_free(state->startMarker);
-        state->startMarker = rsvg_get_url_string(value);
+        state->startMarker = rsvg_get_url_string(value, NULL);
         state->has_startMarker = TRUE;
     }
     else if (g_str_equal(name, "marker-mid")) {
         g_free(state->middleMarker);
-        state->middleMarker = rsvg_get_url_string(value);
+        state->middleMarker = rsvg_get_url_string(value, NULL);
         state->has_middleMarker = TRUE;
     }
     else if (g_str_equal(name, "marker-end")) {
         g_free(state->endMarker);
-        state->endMarker = rsvg_get_url_string(value);
+        state->endMarker = rsvg_get_url_string(value, NULL);
         state->has_endMarker = TRUE;
     }
     else if (g_str_equal(name, "stroke-miterlimit")) {

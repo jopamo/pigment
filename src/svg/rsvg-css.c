@@ -40,10 +40,68 @@
 #include <math.h>
 
 #include <libxml/parser.h>
+#include <liblexa2/css.h>
 #define POINTS_PER_INCH (72.0)
 #define CM_PER_INCH (2.54)
 #define MM_PER_INCH (25.4)
 #define PICA_PER_INCH (6.0)
+
+/* Read one URL component, leaving any paint fallback to the caller. Token
+ * spans borrow str until we copy the complete (possibly escaped) target. */
+typedef struct {
+    gboolean function, string;
+    lxa2_css_token target;
+    size_t end;
+} CssUrl;
+
+static lxa2_status url_token(void* context, const lxa2_css_token* t) {
+    CssUrl* url = context;
+    if (!url->function && t->kind == LXA2_CSS_FUNCTION) {
+        url->function = TRUE;
+        return LXA2_OK;
+    }
+    if (url->function && t->kind == LXA2_CSS_SPACE)
+        return LXA2_OK;
+    if (url->function && !url->string && t->kind == LXA2_CSS_STRING) {
+        url->target = *t;
+        url->string = TRUE;
+        return LXA2_OK;
+    }
+    if (!url->function && t->kind == LXA2_CSS_URL) {
+        url->target = *t;
+        url->end = t->end;
+    }
+    else if (url->string && t->kind == LXA2_CSS_RIGHT_PAREN)
+        url->end = t->end;
+    return LXA2_CANCELLED;
+}
+
+char* rsvg_get_url_string(const char* str, const char** after) {
+    if (g_ascii_strncasecmp(str, "url(", 4))
+        return NULL;
+    CssUrl url = {0};
+    lxa2_span input = {(const uint8_t*)str, strlen(str)};
+    if (lxa2_css_scan(input, RSVG_MAX_CSS_SIZE, url_token, &url) != LXA2_CANCELLED || !url.end)
+        return NULL;
+    lxa2_span target = url.target.spelling;
+    char* result;
+    if (url.target.flags & LXA2_CSS_DECODE) {
+        size_t bytes;
+        if (lxa2_css_decode(target, NULL, 0, &bytes) != LXA2_OK)
+            return NULL;
+        result = g_malloc(bytes + 1);
+        if (lxa2_css_decode(target, (uint8_t*)result, bytes, &bytes) != LXA2_OK) {
+            g_free(result);
+            return NULL;
+        }
+        result[bytes] = 0;
+    }
+    else
+        result = target.size ? g_strndup((const char*)target.data, target.size) : g_strdup("");
+    if (after)
+        *after = str + url.end;
+    return result;
+}
 
 #define SETINHERIT()         \
     G_STMT_START {           \

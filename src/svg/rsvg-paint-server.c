@@ -96,10 +96,11 @@ RsvgPaintServer* rsvg_paint_server_parse(gboolean* inherit, const char* str) {
     if (str == NULL || !strcmp(str, "none"))
         return NULL;
 
-    name = rsvg_get_url_string(str);
+    const char* after;
+    name = rsvg_get_url_string(str, &after);
     if (name) {
         RsvgPaintServerIri* result = rsvg_paint_server_iri(name);
-        g_autofree char* fallback = g_strdup(strchr(str, ')') + 1);
+        g_autofree char* fallback = g_strdup(after);
         g_strstrip(fallback);
         if (g_str_equal(fallback, "currentColor"))
             result->fallback = rsvg_paint_server_solid_current_color();
