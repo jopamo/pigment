@@ -1204,8 +1204,7 @@ void rsvg_state_free_all(RsvgState* state) {
  * @atts: (array zero-terminated=1): list of alternating attributes
  *   and values
  *
- * The property bag will NOT copy the attributes and values. If you need
- * to store them for later, use rsvg_property_bag_dup().
+ * The property bag borrows the attribute names and values.
  *
  * Returns: (transfer full): a new property bag
  */
@@ -1221,28 +1220,6 @@ RsvgPropertyBag* rsvg_property_bag_new(const char** atts) {
     }
 
     return bag;
-}
-
-/**
- * rsvg_property_bag_dup:
- * @bag: property bag to duplicate
- *
- * Returns a copy of @bag that owns the attributes and values.
- *
- * Returns: (transfer full): a new property bag
- */
-RsvgPropertyBag* rsvg_property_bag_dup(RsvgPropertyBag* bag) {
-    RsvgPropertyBag* dup;
-    GHashTableIter iter;
-    gpointer key, value;
-
-    dup = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
-
-    g_hash_table_iter_init(&iter, bag);
-    while (g_hash_table_iter_next(&iter, &key, &value))
-        g_hash_table_insert(dup, (gpointer)g_strdup((char*)key), (gpointer)g_strdup((char*)value));
-
-    return dup;
 }
 
 void rsvg_property_bag_free(RsvgPropertyBag* bag) {

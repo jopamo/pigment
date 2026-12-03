@@ -284,6 +284,50 @@ static void rsvg_start_style(RsvgHandle* ctx, RsvgPropertyBag* atts) {
     ctx->priv->handler = &handler->super;
 }
 
+/* Late author rules and replacement user sheets see the XML spellings, not
+ * serialized computed values. One allocation per nonempty element, including
+ * the value storage for the three frequent direct lookups. */
+static gboolean snapshot_attributes(RsvgNode* node, RsvgPropertyBag* bag, size_t* retained) {
+    const size_t limit = 64u * 1024u * 1024u;
+    guint count = g_hash_table_size(bag);
+    if (!count)
+        return TRUE;
+    size_t left = limit - *retained;
+    if (left < sizeof(char*) || count > (left - sizeof(char*)) / (2 * sizeof(char*)))
+        return FALSE;
+    size_t bytes = (2 * count + 1) * sizeof(char*);
+    GHashTableIter iter;
+    gpointer name, value;
+    g_hash_table_iter_init(&iter, bag);
+    while (g_hash_table_iter_next(&iter, &name, &value)) {
+        size_t n = strlen(name) + 1, v = strlen(value) + 1;
+        if (n > left - bytes || v > left - bytes - n)
+            return FALSE;
+        bytes += n + v;
+    }
+    node->atts = g_try_malloc(bytes);
+    if (!node->atts)
+        return FALSE;
+    const char** slot = node->atts;
+    char* dst = (char*)(slot + 2 * count + 1);
+    g_hash_table_iter_init(&iter, bag);
+    while (g_hash_table_iter_next(&iter, &name, &value)) {
+        *slot++ = dst;
+        dst = g_stpcpy(dst, name) + 1;
+        *slot++ = dst;
+        if (!strcmp(name, "id"))
+            node->id = dst;
+        else if (!strcmp(name, "class"))
+            node->klass = dst;
+        else if (!strcmp(name, "style"))
+            node->style_attr = dst;
+        dst = g_stpcpy(dst, value) + 1;
+    }
+    *slot = NULL;
+    *retained += bytes;
+    return TRUE;
+}
+
 static void rsvg_standard_element_start(RsvgHandle* ctx, const char* name, RsvgPropertyBag* atts) {
     /*replace this stuff with a hash for fast reading! */
     RsvgNode* newnode = NULL;
@@ -415,13 +459,14 @@ static void rsvg_standard_element_start(RsvgHandle* ctx, const char* name, RsvgP
         newnode->parent = ctx->priv->currentnode;
 
         if (atts) {
-            const char* v;
-            if ((v = rsvg_property_bag_lookup(atts, "id")))
-                newnode->id = g_strdup(v);
-            if ((v = rsvg_property_bag_lookup(atts, "class")))
-                newnode->klass = g_strdup(v);
-            if ((v = rsvg_property_bag_lookup(atts, "style")))
-                newnode->style_attr = g_strdup(v);
+            if (!snapshot_attributes(newnode, atts, &ctx->priv->attribute_bytes)) {
+                newnode->free(newnode);
+                if (ctx->priv->error && !*ctx->priv->error)
+                    g_set_error_literal(ctx->priv->error, RSVG_ERROR, RSVG_ERROR_FAILED,
+                                        "cannot retain element attributes");
+                xmlStopParser(ctx->priv->ctxt);
+                return;
+            }
             newnode->has_style_info = 1;
         }
 

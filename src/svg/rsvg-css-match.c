@@ -19,7 +19,7 @@ struct _Plan {
     Atom* required[]; /* subject already matched */
 };
 
-enum { UNIVERSAL = 1, TAG = 2, CLASS = 4, ID = 8 };
+enum { UNIVERSAL = 1, TAG = 2, CLASS = 4, ID = 8, ATTRIBUTE = 16 };
 
 static void atom_free(gpointer data) {
     Atom* atom = data;
@@ -40,6 +40,7 @@ RsvgCssSheet* rsvg_css_sheet_new(void) {
 }
 
 void rsvg_css_sheet_free(RsvgCssSheet* sheet) {
+    g_clear_pointer(&sheet->attributes, g_hash_table_destroy);
     g_hash_table_destroy(sheet->atoms);
     g_hash_table_destroy(sheet->declarations);
     g_free(sheet);
@@ -49,11 +50,55 @@ void rsvg_css_sheet_free(RsvgCssSheet* sheet) {
  * an interned atom. */
 static Atom child, descendant;
 
+typedef struct {
+    Atom* atom;
+    const char* value;
+    guint length;
+    guint16* fallback; /* only for a folded substring search */
+} Predicate;
+
+static char ascii_fold(char c) {
+    return c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c;
+}
+
+/* Only inspect predicates for names present on the element. The canonical
+ * atom owns the operand bytes, independent of the input and parser scratch. */
+static void index_attribute(RsvgCssSheet* sheet, Atom* atom, char* part) {
+    char* separator = strchr(part + 3, RSVG_ATTRIBUTE_SEPARATOR);
+    const char* value = atom->key + (separator - part) + 1;
+    *separator = 0;
+    const char* name = part + 3;
+    if (strchr(name, ':') || !strcmp(name, "xmlns"))
+        return; /* not a null-namespace attribute */
+    if (!sheet->attributes)
+        sheet->attributes = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, (GDestroyNotify)g_array_unref);
+    GArray* predicates = g_hash_table_lookup(sheet->attributes, name);
+    if (!predicates) {
+        predicates = g_array_new(FALSE, FALSE, sizeof(Predicate));
+        g_hash_table_insert(sheet->attributes, g_strdup(name), predicates);
+    }
+    Predicate test = {atom, value, strlen(value), NULL};
+    if (atom->key[1] == '*' && atom->key[2] == 'i' && test.length) {
+        /* The atom allocation includes aligned trailing prefix lengths. */
+        test.fallback = (guint16*)(atom->key + ((strlen(atom->key) + 2) & ~(size_t)1));
+        test.fallback[0] = 0;
+        for (guint i = 1, k = 0; i < test.length; i++) {
+            char c = ascii_fold(value[i]);
+            while (k && ascii_fold(value[k]) != c)
+                k = test.fallback[k - 1];
+            if (ascii_fold(value[k]) == c)
+                k++;
+            test.fallback[i] = k;
+        }
+    }
+    g_array_append_val(predicates, test);
+}
+
 void rsvg_css_sheet_add_selector(RsvgCssSheet* sheet, const char* key, GHashTable* declarations) {
     /* Every emitted term or relation costs at least one cooked CSS byte. */
     Atom* terms[RSVG_MAX_CSS_SELECTOR_LENGTH];
     guint count = 0, anchor = 0, subject_start = 0, rank = 0, specificity = 0;
-    char part[RSVG_MAX_CSS_SELECTOR_LENGTH + 2];
+    char part[RSVG_MAX_CSS_SELECTOR_LENGTH + 4];
     for (const char* p = key; *p;) {
         const char* end = strchr(p, RSVG_SELECTOR_SEPARATOR);
         size_t len = end ? (size_t)(end - p) : strlen(p);
@@ -66,19 +111,26 @@ void rsvg_css_sheet_add_selector(RsvgCssSheet* sheet, const char* key, GHashTabl
         }
         memcpy(part, p, len);
         part[len] = 0;
-        guint kind = *p == '#' ? ID : *p == '.' ? CLASS : *p == ':' ? TAG : UNIVERSAL;
+        guint kind = *p == '#' ? ID : *p == '.' ? CLASS : *p == ':' ? TAG : *p == '[' ? ATTRIBUTE : UNIVERSAL;
         /* Nine bits per column: at most 256 simple selectors per column. */
-        specificity += kind == ID ? 1u << 18 : kind == CLASS ? 1u << 9 : kind == TAG;
+        specificity += kind == ID ? 1u << 18 : (kind == CLASS || kind == ATTRIBUTE) ? 1u << 9 : kind == TAG;
         sheet->kinds |= kind;
         Atom* atom = g_hash_table_lookup(sheet->atoms, part);
         if (!atom) {
-            atom = g_malloc(sizeof(*atom) + len + 1);
+            size_t bytes = len + 1;
+            if (kind == ATTRIBUTE && part[1] == '*' && part[2] == 'i')
+                bytes = ((bytes + 1) & ~(size_t)1) +
+                        sizeof(guint16) * strlen(strchr(part + 3, RSVG_ATTRIBUTE_SEPARATOR) + 1);
+            atom = g_malloc(sizeof(*atom) + bytes);
             atom->subjects = NULL;
             memcpy(atom->key, part, len + 1);
             g_hash_table_insert(sheet->atoms, atom->key, atom);
+            if (kind == ATTRIBUTE)
+                index_attribute(sheet, atom, part);
         }
-        if (kind >= rank) {
-            rank = kind;
+        guint priority = kind == ATTRIBUTE ? CLASS : kind;
+        if (priority >= rank) {
+            rank = priority;
             anchor = count;
         }
         terms[count++] = atom;
@@ -161,8 +213,69 @@ static gint compare_styles(gconstpointer a, gconstpointer b) {
     return 0;
 }
 
+static gboolean attr_equal(const char* a, const char* b, size_t n, gboolean fold) {
+    return fold ? !g_ascii_strncasecmp(a, b, n) : !memcmp(a, b, n);
+}
+
+static gboolean attribute_matches(const Predicate* test, const char* text, size_t len) {
+    char op = test->atom->key[1];
+    if (op == '?')
+        return TRUE;
+    const char* value = test->value;
+    size_t n = test->length;
+    gboolean fold = test->atom->key[2] == 'i';
+    if (len < n)
+        return FALSE;
+    if (op == '=')
+        return len == n && attr_equal(text, value, n, fold);
+    if (op == '|')
+        return (len == n || text[n] == '-') && attr_equal(text, value, n, fold);
+    if (!n)
+        return FALSE;
+    if (op == '^')
+        return attr_equal(text, value, n, fold);
+    if (op == '$')
+        return attr_equal(text + len - n, value, n, fold);
+    if (op == '*') {
+        if (!fold)
+            return strstr(text, value) != NULL;
+        for (size_t i = 0, k = 0; i < len; i++) {
+            char c = ascii_fold(text[i]);
+            while (k && ascii_fold(value[k]) != c)
+                k = test->fallback[k - 1];
+            if (ascii_fold(value[k]) == c && ++k == n)
+                return TRUE;
+        }
+        return FALSE;
+    }
+    /* XML attribute values cannot contain vertical tab. */
+    while (*text) {
+        while (g_ascii_isspace(*text))
+            text++;
+        const char* start = text;
+        while (*text && !g_ascii_isspace(*text))
+            text++;
+        if ((size_t)(text - start) == n && attr_equal(start, value, n, fold))
+            return TRUE;
+    }
+    return FALSE;
+}
+
 static void identify(const RsvgCssSheet* sheet, const RsvgNode* node, Present* set) {
     const char *tag = node->name, *klass = node->klass, *id = node->id;
+    if (sheet->attributes && node->atts) {
+        for (const char** entry = node->atts; *entry; entry += 2) {
+            GArray* tests = g_hash_table_lookup(sheet->attributes, entry[0]);
+            if (!tests)
+                continue;
+            size_t len = strlen(entry[1]);
+            for (guint i = 0; i < tests->len; i++) {
+                const Predicate* test = &g_array_index(tests, Predicate, i);
+                if (attribute_matches(test, entry[1], len))
+                    record(set, test->atom);
+            }
+        }
+    }
     if (sheet->kinds & UNIVERSAL)
         record(set, g_hash_table_lookup(sheet->atoms, "*"));
     if ((sheet->kinds & TAG) && tag)

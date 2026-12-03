@@ -429,6 +429,85 @@ static void selector_term(char* key, size_t* used, size_t* css_bytes, char kind,
     }
 }
 
+/* [ op case name <fe> value. Both separators are impossible in a
+ * decoded UTF-8 identifier or string. Presence has its own operator. */
+static gboolean attribute_key(ParseSession* session,
+                              SheetTokens* tokens,
+                              size_t* cursor,
+                              size_t after,
+                              char* key,
+                              size_t* used,
+                              size_t* css_bytes,
+                              gboolean* valid) {
+    size_t at = *cursor + 1;
+    SheetToken token;
+    lxa2_span name, text, value = {0};
+    char op = '?', mode = 's';
+    *valid = FALSE;
+    if (!nonspace(session, tokens, &at, after, &token, &name))
+        return FALSE;
+    if (at == after || token.kind != LXA2_CSS_IDENT)
+        return TRUE;
+    size_t width = name.size + 2; /* brackets */
+    at++;
+    if (!nonspace(session, tokens, &at, after, &token, &text))
+        return FALSE;
+    if (at == after)
+        return TRUE;
+    if (token.kind != LXA2_CSS_RIGHT_SQUARE) {
+        if (token.kind != LXA2_CSS_DELIM || token.detail > 127 || !strchr("=~|^$*", (int)token.detail))
+            return TRUE;
+        op = (char)token.detail;
+        if (op != '=') {
+            if (++at == after)
+                return TRUE;
+            if (!take(&session->work_left, 1) || !sheet_token(tokens, at, &token, &text))
+                return FALSE;
+            if (token.kind != LXA2_CSS_DELIM || token.detail != '=')
+                return TRUE;
+            width++;
+        }
+        at++;
+        if (!nonspace(session, tokens, &at, after, &token, &value))
+            return FALSE;
+        if (at == after || (token.kind != LXA2_CSS_STRING && token.kind != LXA2_CSS_IDENT))
+            return TRUE;
+        width += 1 + value.size + 2 * (token.kind == LXA2_CSS_STRING);
+        at++;
+        if (!nonspace(session, tokens, &at, after, &token, &text))
+            return FALSE;
+        if (at < after && token.kind == LXA2_CSS_IDENT) {
+            if (keyword(text, "i"))
+                mode = 'i';
+            else if (!keyword(text, "s"))
+                return TRUE;
+            width++;
+            at++;
+            if (!nonspace(session, tokens, &at, after, &token, &text))
+                return FALSE;
+        }
+        if (at == after || token.kind != LXA2_CSS_RIGHT_SQUARE)
+            return TRUE;
+    }
+    *valid = TRUE;
+    *cursor = at;
+    *css_bytes += width;
+    if (*css_bytes > RSVG_MAX_CSS_SELECTOR_LENGTH)
+        return TRUE;
+    if (*used)
+        key[(*used)++] = (char)RSVG_SELECTOR_SEPARATOR;
+    key[(*used)++] = '[';
+    key[(*used)++] = op;
+    key[(*used)++] = mode;
+    memcpy(key + *used, name.data, name.size);
+    *used += name.size;
+    key[(*used)++] = (char)RSVG_ATTRIBUTE_SEPARATOR;
+    if (value.size)
+        memcpy(key + *used, value.data, value.size);
+    *used += value.size;
+    return TRUE;
+}
+
 static gboolean selector_key(ParseSession* session,
                              SheetTokens* tokens,
                              size_t first,
@@ -465,6 +544,16 @@ static gboolean selector_key(ParseSession* session,
             selector_term(key, &used, &css_bytes, relation, (lxa2_span){0});
             relation = 0;
             bare_universal = started = FALSE;
+        }
+        if (t.kind == LXA2_CSS_LEFT_SQUARE) {
+            gboolean valid;
+            if (!attribute_key(session, tokens, &at, after, key, &used, &css_bytes, &valid))
+                return FALSE;
+            if (!valid)
+                return TRUE;
+            started = TRUE;
+            bare_universal = FALSE;
+            continue;
         }
         char kind;
         if (t.kind == LXA2_CSS_IDENT && (dot || !started)) {
@@ -866,10 +955,10 @@ static gboolean emit_rule(ParseSession* session,
              * the plan, and backing hash capacity. Charge before insertion. */
             size_t index_charge = 0;
             if (!g_hash_table_contains(session->sheet->declarations, key)) {
-                index_charge = key_length + 128;
+                index_charge = (strchr(key, RSVG_ATTRIBUTE_SEPARATOR) ? 3 : 1) * key_length + (*key == '[' ? 512 : 128);
                 for (size_t j = 0; j < key_length; j++)
                     if ((guchar)key[j] == RSVG_SELECTOR_SEPARATOR)
-                        index_charge += 128;
+                        index_charge += key[j + 1] == '[' ? 512 : 128;
             }
             if (!g_size_checked_add(&charge, index_charge + key_length, name.size) ||
                 !g_size_checked_add(&charge, charge, value.length) || !g_size_checked_add(&charge, charge, 512) ||

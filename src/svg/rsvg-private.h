@@ -140,6 +140,7 @@ struct RsvgHandlePrivate {
 
     int xinclude_depth;
     GSList* xml_ns_stack; /* stack of per-element xmlns bindings (GHashTable*) */
+    size_t attribute_bytes; /* cumulative owned selector snapshots */
 };
 
 typedef struct {
@@ -272,10 +273,10 @@ struct _RsvgNode {
     GPtrArray* children;
     RsvgNodeType type;
     char* name; /* owned */
-    char* id;
-    char* klass;
-    char* style_attr;
-    RsvgPropertyBag* atts;
+    const char* id;
+    const char* klass;
+    const char* style_attr;
+    const char** atts; /* packed name/value pairs; id, klass and style_attr borrow from here */
     guint has_style_info : 1;
     void (*free)(RsvgNode* self);
     void (*draw)(RsvgNode* self, RsvgDrawingCtx* ctx, int dominate);
@@ -292,8 +293,6 @@ struct _RsvgNodeChars {
 
 G_GNUC_INTERNAL
 RsvgPropertyBag* rsvg_property_bag_new(const char** atts);
-G_GNUC_INTERNAL
-RsvgPropertyBag* rsvg_property_bag_dup(RsvgPropertyBag* bag);
 G_GNUC_INTERNAL
 void rsvg_property_bag_free(RsvgPropertyBag* bag);
 G_GNUC_INTERNAL

@@ -116,11 +116,7 @@ void _rsvg_node_finalize(RsvgNode* self) {
     if (self->children != NULL)
         g_ptr_array_free(self->children, TRUE);
     g_free(self->name);
-    g_free(self->id);
-    g_free(self->klass);
-    g_free(self->style_attr);
-    if (self->atts)
-        rsvg_property_bag_free(self->atts);
+    g_free(self->atts);
 }
 
 void _rsvg_node_free(RsvgNode* self) {
@@ -359,18 +355,16 @@ static void rsvg_node_svg_set_atts(RsvgNode* self, RsvgHandle* ctx, RsvgProperty
         if ((value = rsvg_property_bag_lookup(atts, "id"))) {
             rsvg_defs_register_name(ctx->priv->defs, value, &svg->super);
         }
-        /*
-         * style element is not loaded yet here, so we need to store those attribues
-         * to be applied later.
-         */
-        svg->super.atts = rsvg_property_bag_dup(atts);
     }
 }
 
 void _rsvg_node_svg_apply_atts(RsvgNodeSvg* self, RsvgHandle* ctx) {
     RsvgNode* node = (RsvgNode*)self;
-    if (node->atts && rsvg_property_bag_size(node->atts))
-        rsvg_parse_style_attrs(ctx, node, node->atts);
+    if (node->atts) {
+        RsvgPropertyBag* bag = rsvg_property_bag_new(node->atts);
+        rsvg_parse_style_attrs(ctx, node, bag);
+        rsvg_property_bag_free(bag);
+    }
 }
 
 static void _rsvg_svg_free(RsvgNode* self) {

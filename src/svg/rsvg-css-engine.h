@@ -25,11 +25,13 @@ typedef struct {
 typedef struct {
     GHashTable* declarations;
     GHashTable* atoms;
+    GHashTable* attributes; /* optional name -> compiled predicates */
     unsigned kinds;
 } RsvgCssSheet;
 
 /* Invalid in UTF-8, so decoded CSS identifiers can never contain the separator. */
 #define RSVG_SELECTOR_SEPARATOR 0xff
+#define RSVG_ATTRIBUTE_SEPARATOR 0xfe
 
 struct _RsvgCssEngine {
     RsvgHandle* ctx;
