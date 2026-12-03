@@ -178,7 +178,7 @@ static gboolean sheet_token(SheetTokens* sheet, size_t index, SheetToken* token,
  * token offset, or the EOF offset for an unfinished component. */
 typedef struct {
     uint32_t open, close;
-    lxa2_css_kind expected;
+    uint8_t expected, has_error;
 } Block;
 
 typedef struct {
@@ -189,6 +189,7 @@ typedef struct {
 typedef struct {
     size_t after;
     gboolean closed;
+    gboolean has_error;
 } Component;
 
 static lxa2_css_kind closer(lxa2_css_kind kind) {
@@ -207,7 +208,7 @@ static lxa2_css_kind closer(lxa2_css_kind kind) {
 
 static gboolean index_blocks(ParseSession* session, SheetTokens* tokens, Blocks* blocks) {
     size_t count = tokens->entries.count, depth = 0;
-    uint32_t top = 0;
+    uint32_t top = 0, last_error_after = 0;
     if (!count || count > UINT32_MAX || !take(&session->work_left, count))
         return FALSE;
     blocks->end = count - 1;
@@ -218,7 +219,7 @@ static gboolean index_blocks(ParseSession* session, SheetTokens* tokens, Blocks*
             return FALSE;
         lxa2_css_kind expected = closer(t.kind);
         if (expected != LXA2_CSS_EOF) {
-            Block entry = {(uint32_t)i, top, expected};
+            Block entry = {(uint32_t)i, top, expected, 0};
             /* No nested parse runs while this sheet's index is being built. */
             if (++depth > CSS_BLOCK_DEPTH || !push(&blocks->entries, &entry))
                 return FALSE;
@@ -233,8 +234,12 @@ static gboolean index_blocks(ParseSession* session, SheetTokens* tokens, Blocks*
                 if (!(slot = entry_at(&blocks->entries, top - 1)))
                     return FALSE;
                 Block* b = slot;
-                if (t.kind != LXA2_CSS_EOF && t.kind != b->expected)
+                if (t.kind != LXA2_CSS_EOF && t.kind != b->expected) {
+                    last_error_after = (uint32_t)i + 1;
                     break;
+                }
+                /* This includes errors in nested components, without rescanning. */
+                b->has_error = last_error_after > b->open;
                 top = b->close;
                 b->close = (uint32_t)i;
                 depth--;
@@ -242,6 +247,8 @@ static gboolean index_blocks(ParseSession* session, SheetTokens* tokens, Blocks*
                     break;
             }
         }
+        else if (t.kind == LXA2_CSS_BAD_STRING || t.kind == LXA2_CSS_BAD_URL)
+            last_error_after = (uint32_t)i + 1;
     }
     return TRUE;
 }
@@ -255,7 +262,7 @@ static gboolean component(ParseSession* session,
     if (at >= limit || limit > blocks->end || !take(&session->work_left, 1))
         return FALSE;
     if (closer(kind) == LXA2_CSS_EOF) {
-        *part = (Component){at + 1, FALSE};
+        *part = (Component){.after = at + 1};
         return TRUE;
     }
     size_t lo = 0, hi = blocks->entries.count;
@@ -267,6 +274,7 @@ static gboolean component(ParseSession* session,
         const Block* b = slot;
         if (b->open == at) {
             part->closed = b->close < blocks->end;
+            part->has_error = b->has_error;
             part->after = (size_t)b->close + part->closed;
             return b->close > at && part->after <= limit;
         }
@@ -768,85 +776,84 @@ static gboolean selector_key(ParseSession* session,
     return TRUE;
 }
 
-/* An unsupported selector is a negative feature test, but an error token
- * invalidates the condition even under `not`. The enclosing function has
- * a checked closing link: every inner opener has a matching closer, so an
- * excess closer is necessarily unmatched (including a mismatched kind). */
-static gboolean selector_probe(ParseSession* session, SheetTokens* tokens, size_t at, size_t end, int* result) {
-    size_t cursor = at, length;
-    if (!selector_key(session, tokens, &cursor, end, NULL, &length))
-        return FALSE;
-    *result = length && cursor == end;
-    if (*result)
-        return TRUE;
-    if (!take(&session->work_left, end - at))
-        return FALSE;
-    int balance = 0;
-    for (; at < end; at++) {
-        const SheetToken* t = entry_at(&tokens->entries, at);
-        if (t->kind == LXA2_CSS_BAD_STRING || t->kind == LXA2_CSS_BAD_URL) {
-            *result = -1;
-            break;
-        }
-        if (closer(t->kind) != LXA2_CSS_EOF)
-            balance++;
-        else if (t->kind == LXA2_CSS_RIGHT_PAREN || t->kind == LXA2_CSS_RIGHT_BRACE || t->kind == LXA2_CSS_RIGHT_SQUARE)
-            balance--;
-    }
-    if (balance)
-        *result = -1;
-    return TRUE;
-}
+/* INVALID at the outermost level skips the rule. Inside a well-formed
+ * parenthesis block it falls back to <general-enclosed>, which tests false.
+ * OPAQUE is a recognized feature test we do not evaluate, even under not.
+ * A FALSE return, unlike any condition result, rejects the stylesheet. */
+typedef enum { CONDITION_INVALID, CONDITION_OPAQUE, CONDITION_NO, CONDITION_YES } Condition;
 
-/* A negative result (-1) means malformed or outside the evaluated grammar;
- * don't turn an unimplemented declaration test into a positive via `not`.
- * FALSE as a return value is reserved for resource failure. No AST or
- * selector keys survive the test, and no element is needed to evaluate it. */
-static gboolean selector_condition(ParseSession* session,
+static gboolean supports_condition(ParseSession* session,
                                    SheetTokens* tokens,
                                    Blocks* blocks,
                                    size_t at,
                                    size_t end,
                                    unsigned depth,
-                                   int* result) {
+                                   Condition* result) {
     SheetToken t;
     lxa2_span text;
-    *result = -1;
+    *result = CONDITION_INVALID;
     if (!nonspace(session, tokens, &at, end, &t, &text))
         return FALSE;
     gboolean negate = at < end && t.kind == LXA2_CSS_IDENT && keyword(text, "not");
+    if (depth > 1 && at < end && t.kind == LXA2_CSS_IDENT) {
+        size_t next = at + 1;
+        SheetToken token;
+        lxa2_span name;
+        if (!nonspace(session, tokens, &next, end, &token, &name))
+            return FALSE;
+        if (next < end && token.kind == LXA2_CSS_COLON) {
+            *result = CONDITION_OPAQUE; /* (property: value) */
+            return TRUE;
+        }
+    }
     if (negate) {
         at++;
         if (!nonspace(session, tokens, &at, end, &t, &text))
             return FALSE;
     }
     enum { FIRST, AND, OR } op = FIRST;
-    int value = 0;
+    Condition value = CONDITION_NO;
     while (at < end) {
         gboolean group = t.kind == LXA2_CSS_LEFT_PAREN;
-        if (!group && (t.kind != LXA2_CSS_FUNCTION || !keyword(text, "selector")))
+        if (!group && t.kind != LXA2_CSS_FUNCTION)
             return TRUE;
         Component part;
         if (!component(session, blocks, at, end, t.kind, &part))
             return FALSE;
-        if (!part.closed)
+        if (!part.closed || part.has_error)
             return TRUE;
-        int item;
+        Condition item;
         if (group) {
             if (depth == RSVG_MAX_CSS_CONDITION_DEPTH ||
-                !selector_condition(session, tokens, blocks, at + 1, part.after - 1, depth + 1, &item))
+                !supports_condition(session, tokens, blocks, at + 1, part.after - 1, depth + 1, &item))
                 return FALSE;
+            if (item == CONDITION_INVALID)
+                item = CONDITION_NO;
         }
-        else if (!selector_probe(session, tokens, at + 1, part.after - 1, &item))
-            return FALSE;
-        if (item < 0)
-            return TRUE;
-        value = op == FIRST ? item : op == AND ? value && item : value || item;
+        else if (keyword(text, "selector")) {
+            size_t cursor = at + 1, length;
+            if (!selector_key(session, tokens, &cursor, part.after - 1, NULL, &length))
+                return FALSE;
+            item = length && cursor == part.after - 1 ? CONDITION_YES : CONDITION_NO;
+        }
+        else if (keyword(text, "font-tech") || keyword(text, "font-format") || keyword(text, "at-rule") ||
+                 keyword(text, "named-feature"))
+            item = CONDITION_OPAQUE;
+        else
+            item = CONDITION_NO; /* Unrecognized function: <general-enclosed>. */
+        if (op == FIRST)
+            value = item;
+        else if (value == CONDITION_OPAQUE || item == CONDITION_OPAQUE)
+            value = CONDITION_OPAQUE;
+        else if ((op == AND && item == CONDITION_NO) || (op == OR && item == CONDITION_YES))
+            value = item;
         at = part.after;
         if (!nonspace(session, tokens, &at, end, &t, &text))
             return FALSE;
         if (at == end) {
-            *result = negate ? !value : value;
+            *result = !negate || value == CONDITION_OPAQUE ? value
+                      : value == CONDITION_YES             ? CONDITION_NO
+                                                           : CONDITION_YES;
             return TRUE;
         }
         if (negate || t.kind != LXA2_CSS_IDENT)
@@ -1253,10 +1260,10 @@ static gboolean walk(ParseSession* session, SheetTokens* tokens, Blocks* blocks,
             else if (rule.body_after && (keyword(text, "media") || keyword(text, "supports"))) {
                 past_imports = TRUE;
                 if (keyword(text, "supports")) {
-                    int result;
-                    if (!selector_condition(session, tokens, blocks, rule.first, rule.end, 1, &result))
+                    Condition result;
+                    if (!supports_condition(session, tokens, blocks, rule.first, rule.end, 1, &result))
                         return FALSE;
-                    applies = result == 1;
+                    applies = result == CONDITION_YES;
                 }
                 else if (!screen_media(session, tokens, blocks, rule.first, rule.end, &applies))
                     return FALSE;
