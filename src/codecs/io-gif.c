@@ -167,8 +167,12 @@ static gboolean gif_read(GifContext* context, guchar* buffer, size_t len) {
     return TRUE;
 }
 
+static guint gif_palette_bytes(guchar flags) {
+    return 3 * (2u << (flags & 7));
+}
+
 static void gif_start_palette(GifContext* context, guchar flags) {
-    context->palette_bytes = 3 * (2u << (flags & 7));
+    context->palette_bytes = gif_palette_bytes(flags);
     context->palette_pos = 0;
     context->state = GIF_GET_COLORMAP;
 }
@@ -334,6 +338,18 @@ no_memory:
     return -2;
 }
 
+static int gif_read_lzw_blocks(GifContext* context, gboolean retain) {
+    int retval;
+    do {
+        retval = gif_read_lzw_block(context, retain);
+    } while (retval == 1);
+    return retval;
+}
+
+static gboolean gif_skipping_frame(const GifContext* context) {
+    return context->first_frame_only && context->animation->first_frame != NULL;
+}
+
 static int gif_get_lzw(GifContext* context) {
     int retval;
     guint previous_length;
@@ -354,6 +370,14 @@ static int gif_get_lzw(GifContext* context) {
             return -2;
         }
 
+        context->skipped_length = 0;
+        if (gif_skipping_frame(context)) {
+            /* Static file reads never resume after a short read. No playback record is needed. */
+            context->animation->total_time += delay_time;
+            retval = gif_read_lzw_blocks(context, FALSE);
+            goto frame_done;
+        }
+
         context->frame = g_try_malloc0(sizeof *context->frame);
         if (context->frame == NULL) {
             g_set_error_literal(context->error, GDK_PIXBUF_ERROR, GDK_PIXBUF_ERROR_INSUFFICIENT_MEMORY,
@@ -362,7 +386,6 @@ static int gif_get_lzw(GifContext* context) {
         }
 
         context->lzw_capacity = 0;
-        context->skipped_length = 0;
         context->frame->lzw_code_size = context->lzw_set_code_size;
 
         context->frame->width = context->frame_len;
@@ -424,12 +447,8 @@ static int gif_get_lzw(GifContext* context) {
     GdkPixbufFrame* frame = context->frame;
     int width = MIN(frame->width, context->animation->width - frame->x_offset);
     int height = MIN(frame->height, context->animation->height - frame->y_offset);
-    gboolean retain =
-        width > 0 && height > 0 && (!context->first_frame_only || frame == context->animation->first_frame);
     previous_length = frame->lzw_length;
-    do {
-        retval = gif_read_lzw_block(context, retain);
-    } while (retval == 1);
+    retval = gif_read_lzw_blocks(context, width > 0 && height > 0);
     /* Only completed data blocks can change the prepared canvas. */
     if (retval != -2 && context->animation->first_frame == context->frame && frame->lzw_length != previous_length) {
         GdkPixbuf* pixbuf = gdk_pixbuf_animation_get_static_image(GDK_PIXBUF_ANIMATION(context->animation));
@@ -440,6 +459,7 @@ static int gif_get_lzw(GifContext* context) {
         }
         (*context->updated_func)(pixbuf, frame->x_offset, frame->y_offset, width, height, context->user_data);
     }
+frame_done:
     if (retval == 0) {
         context->frame = NULL;
         context->state = GIF_GET_NEXT_STEP;
@@ -569,6 +589,13 @@ static gint gif_get_frame_info(GifContext* context) {
     context->frame_interlace = BitSet(buf[8], INTERLACE);
 
     if (BitSet(buf[8], LOCALCOLORMAP)) {
+        if (gif_skipping_frame(context)) {
+            guchar discard[sizeof context->animation->color_map];
+            if (!gif_read(context, discard, gif_palette_bytes(buf[8])))
+                return -1;
+            gif_set_prepare_lzw(context);
+            return 0;
+        }
         /* All byte indices remain addressable; undeclared entries are black. */
         context->local_palette = g_try_malloc0(sizeof context->animation->color_map);
         if (context->local_palette == NULL) {
